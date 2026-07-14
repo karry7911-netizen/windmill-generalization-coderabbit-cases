@@ -147,6 +147,16 @@ pub async fn connect(
         .min_connections(0)
         .max_connections(max_connections)
         .max_lifetime(Duration::from_secs(30 * 60)); // 30 mins
+    // Optionally fail fast on acquire instead of the 30s sqlx default. On a
+    // single-connection embedded Postgres, a straggler that briefly holds the
+    // sole connection (a nested acquire) then frees it and errors, rather than
+    // cascading into a 30s+ instance-wide wedge. Unset => sqlx default
+    // (unchanged for normal deployments).
+    if let Ok(secs) = std::env::var("DATABASE_ACQUIRE_TIMEOUT_SECS") {
+        if let Ok(secs) = secs.parse::<u64>() {
+            pool_options = pool_options.acquire_timeout(Duration::from_secs(secs));
+        }
+    }
     if worker_mode {
         pool_options = pool_options.idle_timeout(Duration::from_secs(60));
     }
