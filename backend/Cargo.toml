@@ -91,6 +91,10 @@ version = "1.750.0"
 authors = ["Ruben Fiszel <ruben@windmill.dev>"]
 edition = "2021"
 
+[lib]
+name = "windmill"
+path = "./src/lib.rs"
+
 [[bin]]
 name = "windmill"
 path = "./src/main.rs"
