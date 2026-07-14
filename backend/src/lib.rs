@@ -593,7 +593,15 @@ fn print_help() {
     println!("- At startup, Windmill logs currently set configuration keys for visibility.");
 }
 
-async fn windmill_main() -> anyhow::Result<()> {
+/// The full Windmill process entry point (server + worker + monitor), driven
+/// entirely by env vars (`MODE`, `DATABASE_URL`, `PORT`, `SUPERADMIN_SECRET`, …)
+/// — no CLI args. Exposed so it can be run **in-process** by an embedder such as
+/// minimill (which boots an embedded Postgres, sets `DATABASE_URL`, then spawns
+/// this on its own runtime) instead of launching the `windmill` binary as a
+/// subprocess. Not re-entrant: installs the global tracing subscriber, the rustls
+/// provider, and a SIGTERM handler, and initializes process-global caches — run
+/// it at most once per process, and let it own tracing (don't init your own).
+pub async fn windmill_main() -> anyhow::Result<()> {
     let (killpill_tx, mut killpill_rx) = KillpillSender::new(2);
     let mut monitor_killpill_rx = killpill_tx.subscribe();
     let (killpill_phase2_tx, _killpill_phase2_rx) = tokio::sync::broadcast::channel::<()>(2);
