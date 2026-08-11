@@ -10,6 +10,19 @@ export interface PersistedArtifact {
 	sessionId: string
 	chatId?: string
 	kind: ArtifactKind
+	/** What the artifact is for, where that outlives the session — as opposed to `kind`,
+	 * which is its format. Optional, so records written before it read as undefined. */
+	role?: 'plan'
+	/** `sessionId` on the session's one plan, absent on everything else. Its only job is to
+	 * carry the unique index that makes a second plan impossible: IndexedDB leaves a record
+	 * out of an index whose key path it lacks, so ordinary artifacts cannot collide, and the
+	 * constraint holds across two tabs of one session where no in-memory guard could. */
+	planKey?: string
+	/** Plans only: the version that stands as the agreed plan. Below the current version
+	 * means the current text is a proposal the user has not decided on — the only writer
+	 * that can leave it that way is exit_plan_mode, since every write outside plan mode
+	 * carries it forward. Undefined means nothing here was ever approved. */
+	approvedVersion?: number
 	name: string
 	content: string
 	createdAt: number
@@ -54,6 +67,22 @@ export function currentVersion(a: Pick<PersistedArtifact, 'version'>): number {
 	return a.version ?? 1
 }
 
+/**
+ * Whether the text of `atVersion` — the current one unless given — is the agreed plan.
+ * False for an ordinary artifact, for a plan nothing was ever approved on, and for one
+ * whose newest version is an undecided proposal.
+ *
+ * `atVersion` is for a reader looking at history: the answer belongs to the version on
+ * screen, not to the document. Asking about the document while showing an older version
+ * labels the plan the user agreed to a draft as soon as a later proposal exists.
+ */
+export function isApprovedPlan(
+	a: Pick<PersistedArtifact, 'role' | 'approvedVersion' | 'version'>,
+	atVersion?: number
+) {
+	return a.role === 'plan' && a.approvedVersion === (atVersion ?? currentVersion(a))
+}
+
 export function versionKey(artifactId: string, version: number): string {
 	return `${artifactId}:${version}`
 }
@@ -70,7 +99,7 @@ interface ArtifactsSchema extends IDBSchema {
 	items: {
 		key: string
 		value: PersistedArtifact
-		indexes: { 'by-session': string }
+		indexes: { 'by-session': string; 'by-plan-key': string }
 	}
 	versions: {
 		key: string
@@ -82,13 +111,20 @@ interface ArtifactsSchema extends IDBSchema {
 // User-scoped like the chat-history store these are keyed against: no cross-user
 // co-residency on a shared browser.
 const dbh = userScopedDb<ArtifactsSchema>('copilot-artifacts', {
-	version: 2,
-	// Runs for a fresh database and for the v1 upgrade alike, so create each store only
-	// when it is missing.
-	upgrade(db) {
-		if (!db.objectStoreNames.contains('items')) {
-			const store = db.createObjectStore('items', { keyPath: 'id' })
-			store.createIndex('by-session', 'sessionId')
+	version: 3,
+	// Runs for a fresh database and for every earlier version alike, so create each store
+	// and index only when it is missing.
+	upgrade(db, tx) {
+		const items = db.objectStoreNames.contains('items')
+			? tx.objectStore('items')
+			: (() => {
+					const store = db.createObjectStore('items', { keyPath: 'id' })
+					store.createIndex('by-session', 'sessionId')
+					return store
+				})()
+		if (!items.indexNames.contains('by-plan-key')) {
+			// Earlier rows have no planKey, so upgrading can build the unique index safely.
+			items.createIndex('by-plan-key', 'planKey', { unique: true })
 		}
 		if (!db.objectStoreNames.contains('versions')) {
 			const store = db.createObjectStore('versions', { keyPath: 'key' })
@@ -135,6 +171,26 @@ export async function listArtifactsForSession(sessionId: string): Promise<Persis
 	}
 }
 
+/** The session's plan document, or undefined. Indexed, so it answers without reading the
+ * session's other artifacts — and it sees a plan another tab wrote, which memory cannot. */
+export async function getPlanArtifactForSession(
+	sessionId: string
+): Promise<PersistedArtifact | undefined> {
+	const db = await getDB()
+	if (!db) return undefined
+	try {
+		return await db.getFromIndex('items', 'by-plan-key', sessionId)
+	} catch (err) {
+		console.error('Could not read session plan', err)
+		return undefined
+	}
+}
+
+/** What became of a write. `unavailable` is the store running without a database at all
+ * (private browsing, an open that gave up), where nothing is persisted and nothing was
+ * refused — distinct from `rejected`, which is the database turning this write down. */
+export type WriteOutcome = 'saved' | 'rejected' | 'unavailable'
+
 /**
  * Write an artifact and the snapshots that edit produced in one transaction.
  *
@@ -142,39 +198,66 @@ export async function listArtifactsForSession(sessionId: string): Promise<Persis
  * as complete, because listVersions synthesizes N from the row itself — until the next
  * edit overwrites that row, at which point N's content is gone and the history has a
  * hole nothing can back-fill.
+ *
+ * Reports the outcome rather than throwing. Most callers ignore it and degrade like the
+ * reads do — an artifact usable for the session but unpersisted. A caller whose write
+ * carries a *constraint* cannot: for the plan, being refused is the answer.
  */
 export async function putArtifactWithVersions(
 	artifact: PersistedArtifact,
 	snapshots: ArtifactVersion[]
-): Promise<void> {
+): Promise<WriteOutcome> {
 	const db = await getDB()
-	if (!db) return
+	if (!db) return 'unavailable'
+	const tx = db.transaction(['items', 'versions'], 'readwrite')
+	// Observed here, before the first await, and awaited as the return value below — never
+	// inside the try. idb builds `done` when it wraps the transaction and rejects it when the
+	// transaction aborts, so a failing request rejects `done` while control is already in the
+	// catch, with nothing attached to it. That is an unhandled rejection, and the unique index
+	// on `planKey` made it a routine path rather than a theoretical one.
+	const settled: Promise<WriteOutcome> = tx.done.then(
+		() => 'saved',
+		() => 'rejected'
+	)
 	try {
-		const tx = db.transaction(['items', 'versions'], 'readwrite')
 		const versions = tx.objectStore('versions')
 		await tx.objectStore('items').put(artifact)
 		for (const entry of snapshots) await versions.put(entry)
 		const newest = snapshots.at(-1)
-		if (newest) await pruneVersionsIn(versions, artifact.id, newest.content.length)
-		await tx.done
+		if (newest) {
+			await pruneVersionsIn(versions, artifact.id, newest.content.length, artifact.approvedVersion)
+		}
 	} catch (err) {
-		// A rejected write (most likely QuotaExceededError) leaves the artifact usable for the
-		// session but unpersisted — degrade like the reads rather than throwing at the caller.
 		console.error('Could not persist artifact', err)
 	}
+	return settled
 }
 
+/**
+ * Drop the oldest snapshots past the budget, except the one `protect` names.
+ *
+ * A plan approved at v1 and then planned against for twenty more rounds would otherwise
+ * lose the very version that stands as agreed — and with it the card that opened it, the
+ * banner offering it back, and read_artifact at that version. Protecting it does not raise
+ * the budget: it is excluded from the candidates, not added on top, so the same number of
+ * snapshots survives and what is kept simply stops being a contiguous run.
+ */
 async function pruneVersionsIn(
 	store: VersionsStore,
 	artifactId: string,
-	newestChars: number
+	newestChars: number,
+	protect?: number
 ): Promise<void> {
 	const keys = await store.index('by-artifact').getAllKeys(artifactId)
 	const keep = versionsToKeep(newestChars)
 	if (keys.length <= keep) return
+	const protectedKey = protect === undefined ? undefined : versionKey(artifactId, protect)
 	// Keys sort lexicographically, which puts ":10" before ":2" — order by the parsed
 	// number so pruning drops the genuinely oldest snapshots.
-	const oldest = keys.sort((a, b) => versionOf(a) - versionOf(b)).slice(0, keys.length - keep)
+	const oldest = keys
+		.sort((a, b) => versionOf(a) - versionOf(b))
+		.filter((key) => key !== protectedKey)
+		.slice(0, keys.length - keep)
 	for (const key of oldest) await store.delete(key)
 }
 

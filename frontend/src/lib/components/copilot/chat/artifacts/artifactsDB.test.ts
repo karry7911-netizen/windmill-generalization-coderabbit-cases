@@ -66,6 +66,20 @@ describe('artifactsDB', () => {
 		expect(db.artifactMimeType('html')).toBe('text/html')
 	})
 
+	it('answers "is this the agreed plan" about the version asked for', () => {
+		// A plan approved at v1, then revised into a proposal the user has not agreed to.
+		const plan = { role: 'plan' as const, approvedVersion: 1, version: 2 }
+		expect(db.isApprovedPlan(plan)).toBe(false)
+		// Someone reading v1 is reading the plan they agreed to — labelling that a draft
+		// because a later proposal exists is what the version argument is for.
+		expect(db.isApprovedPlan(plan, 1)).toBe(true)
+		expect(db.isApprovedPlan(plan, 2)).toBe(false)
+		// And the converse: an older version does not inherit the newest one's approval.
+		expect(db.isApprovedPlan({ role: 'plan', approvedVersion: 3, version: 3 }, 2)).toBe(false)
+		// Never a plan at all.
+		expect(db.isApprovedPlan({ approvedVersion: 1, version: 1 }, 1)).toBe(false)
+	})
+
 	it('round-trips an artifact through put/get', async () => {
 		await db.putArtifact(artifact({ id: 'x', name: 'Plan', content: 'body' }))
 		expect(await db.getArtifact('x')).toMatchObject({ id: 'x', name: 'Plan', content: 'body' })
@@ -147,6 +161,24 @@ describe('artifactsDB', () => {
 		// oldest, which is what separates v9 from v10 surviving.
 		expect(kept[0].version).toBe(total)
 		expect(kept.at(-1)?.version).toBe(total - db.MAX_VERSIONS_PER_ARTIFACT + 1)
+	})
+
+	it('never prunes away the version that stands as the approved plan', async () => {
+		// Approve at v1, then plan against it for another twenty rounds: without this the
+		// text the user agreed to is the first thing the ring buffer drops.
+		const total = db.MAX_VERSIONS_PER_ARTIFACT + 5
+		for (let v = 1; v <= total; v++) {
+			await db.putArtifactWithVersions(artifact({ id: 'a1', role: 'plan', approvedVersion: 1 }), [
+				version(v)
+			])
+		}
+
+		const kept = await db.listArtifactVersions('a1')
+		// Protected, not extra: the budget is unchanged, so the survivors are v1 plus the
+		// newest MAX-1 rather than a contiguous run.
+		expect(kept).toHaveLength(db.MAX_VERSIONS_PER_ARTIFACT)
+		expect(kept.at(-1)?.version).toBe(1)
+		expect(kept.at(-2)?.version).toBe(total - db.MAX_VERSIONS_PER_ARTIFACT + 2)
 	})
 
 	it('keeps fewer versions of a large artifact, but never fewer than the minimum', async () => {

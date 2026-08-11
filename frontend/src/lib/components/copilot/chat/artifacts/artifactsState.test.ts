@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { IDBFactory } from 'fake-indexeddb'
-import { SessionArtifactsStore } from './artifactsState.svelte'
+import { planFirst, SessionArtifactsStore } from './artifactsState.svelte'
 import * as db from './artifactsDB'
 
 // The user-scoping subscription is BROWSER-gated; the node test env reports false.
@@ -255,6 +255,90 @@ describe('SessionArtifactsStore', () => {
 		expect((await store.listVersions('legacy')).map((v) => v.version)).toEqual([2, 1])
 	})
 
+	it('holds one plan per session, and frees the slot when it is deleted', async () => {
+		await store.setSession('s1')
+		const plan = await store.create('s1', { name: 'Plan', content: 'x', role: 'plan' })
+		await expect(store.create('s1', { name: 'Other', content: 'y', role: 'plan' })).rejects.toThrow(
+			/already has a plan/
+		)
+		// Another session's slot is its own.
+		await expect(
+			store.create('s2', { name: 'Elsewhere', content: 'z', role: 'plan' })
+		).resolves.toBeDefined()
+
+		await store.remove(plan.id)
+		await expect(store.create('s1', { name: 'Next', content: 'w', role: 'plan' })).resolves.toEqual(
+			expect.objectContaining({ role: 'plan', planKey: 's1' })
+		)
+	})
+
+	it('rejects a second plan written straight to the DB', async () => {
+		// The guard the other two layers cannot provide: a second tab on the same session
+		// reads no in-memory list and never goes through this store's create.
+		const plan = await store.create('s1', { name: 'Plan', content: 'x', role: 'plan' })
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+		// Degrades like every other rejected write here — logged, not thrown at the caller —
+		// so what the invariant rests on is the row never landing.
+		await dbMod.putArtifactWithVersions(mk({ id: 'rogue', role: 'plan', planKey: 's1' }), [])
+
+		expect(consoleError).toHaveBeenCalled()
+		consoleError.mockRestore()
+		expect(await dbMod.getArtifact('rogue')).toBeUndefined()
+		expect((await dbMod.getPlanArtifactForSession('s1'))?.id).toBe(plan.id)
+	})
+
+	it('finds a plan another tab wrote after this store loaded', async () => {
+		// The loaded list was read before the other tab claimed the slot, so answering from it
+		// alone reports no plan — and the next proposal becomes a create the unique index
+		// refuses, instead of a revision of the document that is actually there.
+		await store.setSession('s1')
+		await dbMod.putArtifact(mk({ id: 'other-tab', role: 'plan', planKey: 's1' }))
+
+		expect((await store.findPlanForSession('s1'))?.id).toBe('other-tab')
+	})
+
+	it('refuses a plan the unique index rejected, rather than reporting it saved', async () => {
+		// Another tab took the slot after this store read its own list. The index refuses the
+		// write and the DB layer swallows that, so without reading the slot back the caller is
+		// handed a plan that is nowhere — one the user can approve and act on until a reload
+		// replaces it with the other tab's.
+		await store.setSession('s1')
+		await dbMod.putArtifact(mk({ id: 'other-tab', role: 'plan', planKey: 's1' }))
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+		await expect(store.create('s1', { name: 'Mine', content: 'x', role: 'plan' })).rejects.toThrow(
+			/already has a plan/
+		)
+
+		consoleError.mockRestore()
+		expect((await dbMod.getPlanArtifactForSession('s1'))?.id).toBe('other-tab')
+		expect(store.artifacts.map((a) => a.id)).not.toContain('Mine')
+	})
+
+	it('does not move the approval when a write produces no new version', async () => {
+		// A plan approved at v1 and revised into a proposal the user turned down. Renaming it,
+		// or rewriting it with the text already there, adds no version — so there is nothing
+		// for the approval to move onto, and the refused text must stay refused.
+		await store.setSession('s1')
+		const plan = await store.create('s1', { name: 'Plan', content: 'v1', role: 'plan' })
+		await store.update(plan.id, { approvedVersion: 1 })
+		const refused = await store.update(plan.id, { content: 'v2 the user rejected' })
+		expect(refused).toMatchObject({ version: 2, approvedVersion: 1 })
+
+		const renamed = await store.update(plan.id, {
+			name: 'Plan, renamed',
+			content: 'v2 the user rejected',
+			keepApproved: true
+		})
+		expect(renamed).toMatchObject({ version: 2, approvedVersion: 1 })
+
+		// A write that does add a version still carries it: an edit outside plan mode is one
+		// the user's posture already trusts.
+		const revised = await store.update(plan.id, { content: 'v3', keepApproved: true })
+		expect(revised).toMatchObject({ version: 3, approvedVersion: 3 })
+	})
+
 	it('remove deletes from the DB and the loaded list', async () => {
 		await store.setSession('s1')
 		const created = await store.create('s1', { name: 'Plan', content: 'x' })
@@ -262,6 +346,23 @@ describe('SessionArtifactsStore', () => {
 		await store.remove(created.id)
 		expect(store.artifacts).toEqual([])
 		expect(await dbMod.getArtifact(created.id)).toBeUndefined()
+	})
+})
+
+describe('planFirst', () => {
+	it('pins plans above artifacts updated more recently', () => {
+		// Store order is newest-first; a run that writes a CSV after the plan is
+		// approved would otherwise bury the plan the user keeps coming back to.
+		const csv = mk({ id: 'csv', name: 'runs.csv', updatedAt: 20 })
+		const plan = mk({ id: 'plan', name: 'Add retries', role: 'plan', updatedAt: 10 })
+		expect(planFirst([csv, plan]).map((a) => a.id)).toEqual(['plan', 'csv'])
+	})
+
+	it('keeps each group newest-first, and several plans together', () => {
+		const newPlan = mk({ id: 'p2', role: 'plan', updatedAt: 30 })
+		const doc = mk({ id: 'doc', updatedAt: 20 })
+		const oldPlan = mk({ id: 'p1', role: 'plan', updatedAt: 10 })
+		expect(planFirst([newPlan, doc, oldPlan]).map((a) => a.id)).toEqual(['p2', 'p1', 'doc'])
 	})
 })
 

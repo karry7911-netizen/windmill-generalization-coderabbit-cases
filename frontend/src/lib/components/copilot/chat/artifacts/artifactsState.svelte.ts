@@ -4,6 +4,7 @@ import {
 	deleteArtifact,
 	getArtifact,
 	getArtifactVersion,
+	getPlanArtifactForSession,
 	listArtifactVersions,
 	listArtifactsForSession,
 	putArtifactWithVersions,
@@ -17,6 +18,8 @@ export interface CreateArtifactInput {
 	name: string
 	content: string
 	kind?: ArtifactKind
+	role?: PersistedArtifact['role']
+	approvedVersion?: number
 	chatId?: string
 }
 
@@ -25,6 +28,29 @@ export interface UpdateArtifactInput {
 	content?: string
 	/** Recorded on the snapshot this update produces; ignored if content is unchanged. */
 	note?: string
+	/** The version that stands as the agreed plan. Set explicitly only on approval. */
+	approvedVersion?: number
+	/** Carry an existing approval onto the version this write produces. Opt-in, so a
+	 * caller that forgets it leaves a plan reading as a draft rather than silently
+	 * marking one agreed. Ignored on an artifact nothing was ever approved on: an
+	 * edit cannot launder a refused plan into an approved one. */
+	keepApproved?: boolean
+}
+
+/** A session holds one plan, and this one is taken. Carries the document that holds it,
+ * because the only useful thing a caller can do next is revise that one. */
+export class PlanSlotTakenError extends Error {
+	constructor(readonly plan: PersistedArtifact) {
+		super(`Session ${plan.sessionId} already has a plan document`)
+		this.name = 'PlanSlotTakenError'
+	}
+}
+
+export class ArtifactPersistenceError extends Error {
+	constructor() {
+		super('The plan document could not be saved')
+		this.name = 'ArtifactPersistenceError'
+	}
 }
 
 /**
@@ -83,21 +109,50 @@ export class SessionArtifactsStore {
 		return sortByUpdatedDesc(await listArtifactsForSession(sessionId))
 	}
 
+	/** The session's plan document, or undefined. */
+	async findPlanForSession(sessionId: string): Promise<PersistedArtifact | undefined> {
+		// In-memory first, like get(): a plan whose persist silently failed still holds the slot.
+		// Then the index, even for the loaded session — another tab may have claimed the slot
+		// since this list was read, and missing that one turns the next proposal into a create
+		// the unique index refuses.
+		const inMemory =
+			sessionId === this.#sessionId ? this.artifacts.find((a) => a.role === 'plan') : undefined
+		return inMemory ?? (await getPlanArtifactForSession(sessionId))
+	}
+
 	/** Persist a new artifact for `sessionId` and reflect it in the list if that session is loaded. */
 	async create(sessionId: string, input: CreateArtifactInput): Promise<PersistedArtifact> {
+		// The middle of the three guards on one plan per session: the tools refuse first with
+		// something the model can act on, the unique index catches what races past both. Throw
+		// rather than demote to an ordinary artifact — a caller asking for a slot that is taken
+		// has a wrong idea of the session, and silently granting it something else hides that.
+		const held = input.role === 'plan' ? await this.findPlanForSession(sessionId) : undefined
+		if (held) throw new PlanSlotTakenError(held)
 		const now = Date.now()
 		const artifact: PersistedArtifact = {
 			id: randomUUID(),
 			sessionId,
 			chatId: input.chatId,
 			kind: input.kind ?? 'md',
+			role: input.role,
+			planKey: input.role === 'plan' ? sessionId : undefined,
+			approvedVersion: input.approvedVersion,
 			name: input.name,
 			content: input.content,
 			createdAt: now,
 			updatedAt: now,
 			version: 1
 		}
-		await putArtifactWithVersions(artifact, [snapshotOf(artifact, 1)])
+		const outcome = await putArtifactWithVersions(artifact, [snapshotOf(artifact, 1)])
+		// An ordinary artifact degrades unpersisted; a plan cannot. Returning one the database
+		// refused would let the user approve and execute against a plan that disappears on
+		// reload — and the refusal is nearly always the unique index, i.e. another tab holding
+		// the slot this one thought was free.
+		if (input.role === 'plan' && outcome !== 'saved') {
+			const owner = await getPlanArtifactForSession(sessionId)
+			if (owner) throw new PlanSlotTakenError(owner)
+			throw new ArtifactPersistenceError()
+		}
 		if (sessionId === this.#sessionId) {
 			this.#applyWrite(sortByUpdatedDesc([artifact, ...this.artifacts]))
 		}
@@ -120,10 +175,20 @@ export class SessionArtifactsStore {
 		// otherwise fill the picker with entries the user cannot tell apart.
 		const contentChanged = input.content !== undefined && input.content !== existing.content
 		const version = currentVersion(existing) + (contentChanged ? 1 : 0)
+		// Carried onto a version this write produced, so a write that produces none moves
+		// nothing: a rename, or a rewrite with the text already there, would otherwise stamp
+		// the approval onto whatever version is current — promoting a proposal the user
+		// turned down without a word of it changing.
+		const approvedVersion =
+			input.approvedVersion ??
+			(input.keepApproved && existing.approvedVersion !== undefined && contentChanged
+				? version
+				: existing.approvedVersion)
 		const updated: PersistedArtifact = {
 			...existing,
 			name: input.name ?? existing.name,
 			content: input.content ?? existing.content,
+			approvedVersion,
 			updatedAt: Date.now(),
 			version
 		}
@@ -137,7 +202,8 @@ export class SessionArtifactsStore {
 		if (contentChanged) {
 			snapshots.push(snapshotOf(updated, version, input.note))
 		}
-		await putArtifactWithVersions(updated, snapshots)
+		const outcome = await putArtifactWithVersions(updated, snapshots)
+		if (existing.role === 'plan' && outcome !== 'saved') throw new ArtifactPersistenceError()
 		if (updated.sessionId === this.#sessionId) {
 			this.#applyWrite(sortByUpdatedDesc(this.artifacts.map((a) => (a.id === id ? updated : a))))
 		}
@@ -201,4 +267,15 @@ function snapshotOf(a: PersistedArtifact, version: number, note?: string): Artif
 
 function sortByUpdatedDesc(items: PersistedArtifact[]): PersistedArtifact[] {
 	return [...items].sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+/**
+ * The plan first, the rest still newest-first. Display order only — the store's own order
+ * backs `list_artifacts`, and the plan has no business leading that. Written as a partition
+ * rather than a lift of one row so it survives a session that briefly holds two, which the
+ * load repairs but the list may render before it does.
+ */
+export function planFirst(items: PersistedArtifact[]): PersistedArtifact[] {
+	if (!items.some((a) => a.role === 'plan')) return items
+	return [...items.filter((a) => a.role === 'plan'), ...items.filter((a) => a.role !== 'plan')]
 }
