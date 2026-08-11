@@ -288,6 +288,34 @@ describe('SessionPreviewTabs.open', () => {
 		expect(res.status).toBe('opened')
 	})
 
+	it('leaves the version a reader pinned alone when the model writes to the document', () => {
+		const o = owner()
+		o.open(artifactTarget)
+		o.pinArtifactVersion('art1', 1)
+		expect(o.tabs[0].url).toBe(artifactUrl('art1', 'Plan', 1))
+
+		// Every artifact tool re-opens the document it just wrote, naming no version. Taking
+		// that as "show the newest" would snap the reader out of the version they chose.
+		o.open({ type: 'artifact', id: 'art1', name: 'Plan, revised' })
+		expect(o.tabs[0].url).toBe(artifactUrl('art1', 'Plan, revised', 1))
+
+		// A caller that does name one is a plan card opening what it proposed.
+		o.open({ type: 'artifact', id: 'art1', name: 'Plan, revised', version: 2 })
+		expect(o.tabs[0].url).toBe(artifactUrl('art1', 'Plan, revised', 2))
+
+		// 'latest' is the third intent, and the one omitting a version cannot express: a card
+		// whose proposal *is* the current version, or a plan going up for approval, has to put
+		// that text on screen even though the reader had pinned an older one.
+		o.pinArtifactVersion('art1', 1)
+		o.open({ type: 'artifact', id: 'art1', name: 'Plan, revised', version: 'latest' })
+		expect(o.tabs[0].url).toBe(artifactUrl('art1', 'Plan, revised'))
+
+		// The reader going back to the latest is their own action, through the same clearing.
+		o.pinArtifactVersion('art1', 2)
+		o.pinArtifactVersion('art1', undefined)
+		expect(o.tabs[0].url).toBe(artifactUrl('art1', 'Plan, revised'))
+	})
+
 	it('opens separate tabs for different artifact ids', () => {
 		const o = owner()
 		o.open(artifactTarget)

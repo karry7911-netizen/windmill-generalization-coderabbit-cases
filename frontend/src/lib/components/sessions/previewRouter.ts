@@ -17,13 +17,21 @@ import { normalizePipelineFolder } from '$lib/utils/pipelineFolder'
 import type { WorkspaceItem, WorkspaceItemKind } from '$lib/components/workspacePicker'
 import type { SessionTargetKind } from './sessionRuntime.svelte'
 
+/**
+ * Which version of an artifact to show: a number pins that one, `'latest'` drops any pin,
+ * and omitting it leaves the reader where they are. `undefined` cannot mean "latest" —
+ * every artifact tool re-opens the document it just wrote, so treating that as a request to
+ * move would yank a reader out of the version they chose on each edit the agent makes.
+ */
+export type ArtifactVersionTarget = number | 'latest'
+
 /** What the preview breadcrumb picker can route to: a static workspace page
  * or a workspace item (script/flow/app). The sessions page turns either into
  * an iframe URL. */
 export type PreviewTarget =
 	| { type: 'page'; href: string; label: string }
 	| { type: 'item'; item: WorkspaceItem }
-	| { type: 'artifact'; id: string; name: string }
+	| { type: 'artifact'; id: string; name: string; version?: ArtifactVersionTarget }
 
 export type PreviewPage = { label: string; path: string; icon: DrillIcon }
 
@@ -204,14 +212,25 @@ export function parsePipelineRoute(fullPath: string): string | null {
 
 // The id (before the hash) is the artifact's stable routing identity; the name rides in
 // the hash so the tab strip labels it without a store lookup.
-export function parseArtifactRoute(url: string): { id: string; name: string } | null {
-	const m = url.match(/^artifact:([^#]+)(?:#(.*))?$/)
+export function parseArtifactRoute(
+	url: string
+): { id: string; name: string; version?: number } | null {
+	const m = url.match(/^artifact:([^?#]+)(?:\?v=(\d+))?(?:#(.*))?$/)
 	if (!m) return null
-	return { id: decodeURIComponent(m[1]), name: m[2] ? decodeURIComponent(m[2]) : '' }
+	return {
+		id: decodeURIComponent(m[1]),
+		name: m[3] ? decodeURIComponent(m[3]) : '',
+		// The version being viewed, when it is not the current one. On the url rather than in
+		// the viewer so it is one piece of state: a reload restores the version the user was
+		// reading, and re-opening the same version from a card that already has the tab open
+		// still registers as a change.
+		version: m[2] ? Number(m[2]) : undefined
+	}
 }
 
-export function artifactUrl(id: string, name: string): string {
-	return `artifact:${encodeURIComponent(id)}#${encodeURIComponent(name)}`
+export function artifactUrl(id: string, name: string, version?: number): string {
+	const pinned = version === undefined ? '' : `?v=${version}`
+	return `artifact:${encodeURIComponent(id)}${pinned}#${encodeURIComponent(name)}`
 }
 
 /** Drill-picker leaf key for an artifact, shared by the picker tree and the
@@ -228,12 +247,12 @@ export const isArtifactKey = (key: string) => key.startsWith('artifact:')
 // other route) stays an iframe.
 export type PreviewSlot =
 	| { kind: 'editor'; editorKind: SessionTargetKind | 'pipeline'; path: string }
-	| { kind: 'artifact'; id: string }
+	| { kind: 'artifact'; id: string; version?: number }
 	| { kind: 'iframe' }
 
 export function resolvePreviewTab(url: string): PreviewSlot {
 	const artifact = parseArtifactRoute(url)
-	if (artifact) return { kind: 'artifact', id: artifact.id }
+	if (artifact) return { kind: 'artifact', id: artifact.id, version: artifact.version }
 	const pipelineFolder = parsePipelineRoute(url)
 	if (pipelineFolder) {
 		return { kind: 'editor', editorKind: 'pipeline', path: pipelineFolder }

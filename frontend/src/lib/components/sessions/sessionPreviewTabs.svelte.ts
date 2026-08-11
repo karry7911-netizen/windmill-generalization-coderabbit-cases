@@ -54,7 +54,13 @@ function isEditorTabFor(url: string, target: SessionTarget): boolean {
 // URL a tab should load for a destination: a page's href, an item's edit route, or an artifact's scheme.
 function targetUrl(target: PreviewTarget): string {
 	if (target.type === 'page') return target.href
-	if (target.type === 'artifact') return artifactUrl(target.id, target.name)
+	if (target.type === 'artifact') {
+		return artifactUrl(
+			target.id,
+			target.name,
+			typeof target.version === 'number' ? target.version : undefined
+		)
+	}
 	return `${base}${editPathFor(target.item)}`
 }
 
@@ -357,9 +363,16 @@ export class SessionPreviewTabs {
 		if (target.type === 'artifact') {
 			const existing = this.#tabs.find((t) => parseArtifactRoute(t.url)?.id === target.id)
 			if (existing) {
-				const same = existing.url === url
-				existing.url = url
-				existing.loc = url
+				// Omitted means "leave the reader where they are" — see ArtifactVersionTarget. A
+				// caller wanting the newest text on screen says 'latest', which drops the pin.
+				const pinned =
+					target.version === 'latest'
+						? undefined
+						: (target.version ?? parseArtifactRoute(existing.url)?.version)
+				const kept = artifactUrl(target.id, target.name, pinned)
+				const same = existing.url === kept
+				existing.url = kept
+				existing.loc = kept
 				this.#activeId = existing.id
 				this.#flush()
 				return { status: same ? 'focused' : 'opened' }
@@ -480,6 +493,19 @@ export class SessionPreviewTabs {
 		if (this.#activeId === id) {
 			this.#activeId = (this.#tabs[idx] ?? this.#tabs[idx - 1] ?? this.#tabs[0])?.id ?? ''
 		}
+		this.#flush()
+	}
+
+	/** Show a version of an artifact already open, or the current one when `version` is
+	 * undefined. The reader's own choice, unlike open(), which leaves their pin alone. */
+	pinArtifactVersion(artifactId: string, version: number | undefined): void {
+		const tab = this.#tabs.find((t) => parseArtifactRoute(t.url)?.id === artifactId)
+		const route = tab && parseArtifactRoute(tab.url)
+		if (!tab || !route) return
+		const url = artifactUrl(artifactId, route.name, version)
+		if (tab.url === url) return
+		tab.url = url
+		tab.loc = url
 		this.#flush()
 	}
 
