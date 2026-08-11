@@ -92,6 +92,11 @@ use crate::cgroups::disable_oom_group;
 #[cfg(all(not(target_env = "msvc"), feature = "jemalloc"))]
 use tikv_jemallocator::Jemalloc;
 
+// Since the lib/bin split this `#[global_allocator]` is a *library* item, so any
+// embedder that links `windmill` with the `jemalloc` feature inherits it
+// process-wide and cannot opt out at the binary level (and would clash with its
+// own #[global_allocator]). minimill builds with default-features = false
+// (jemalloc off), so this stays dormant there.
 #[cfg(all(not(target_env = "msvc"), feature = "jemalloc"))]
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;

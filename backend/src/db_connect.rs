@@ -154,10 +154,21 @@ pub async fn connect(
     // sole connection (a nested acquire) then frees it and errors, rather than
     // cascading into a 30s+ instance-wide wedge. Unset => sqlx default
     // (unchanged for normal deployments).
-    if let Ok(secs) = std::env::var("DATABASE_ACQUIRE_TIMEOUT_SECS") {
-        if let Ok(secs) = secs.parse::<u64>() {
-            pool_options = pool_options.acquire_timeout(Duration::from_secs(secs));
-        }
+    match std::env::var("DATABASE_ACQUIRE_TIMEOUT_SECS") {
+        Err(_) => {} // unset => sqlx default (unchanged for normal deployments)
+        Ok(raw) => match raw.parse::<u64>() {
+            Ok(secs) if secs > 0 => {
+                pool_options = pool_options.acquire_timeout(Duration::from_secs(secs));
+            }
+            // Reject malformed values and 0 (Duration::ZERO would fail every
+            // contended acquire): warn instead of silently keeping the 30s
+            // default, which would defeat the knob precisely when the operator
+            // believes it is set.
+            _ => tracing::warn!(
+                "ignoring invalid DATABASE_ACQUIRE_TIMEOUT_SECS={raw:?}: want a positive \
+                 integer number of seconds; keeping the sqlx default acquire timeout"
+            ),
+        },
     }
     if worker_mode {
         pool_options = pool_options.idle_timeout(Duration::from_secs(60));
