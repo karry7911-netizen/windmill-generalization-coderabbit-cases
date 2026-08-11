@@ -1,7 +1,7 @@
 <script lang="ts">
 	import Markdown from 'svelte-exmarkdown'
 	import { gfmPlugin } from 'svelte-exmarkdown/gfm'
-	import { Code, Eye, FileText, Copy, Check, Download } from 'lucide-svelte'
+	import { Code, Eye, FileText, Copy, Check, Download, ClipboardList } from 'lucide-svelte'
 	import { Button } from '$lib/components/common'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
@@ -13,6 +13,7 @@
 		artifactFilename,
 		artifactMimeType,
 		currentVersion,
+		isApprovedPlan,
 		type ArtifactVersion,
 		type PersistedArtifact
 	} from './artifactsDB'
@@ -21,32 +22,27 @@
 	import type { SessionArtifactsStore } from './artifactsState.svelte'
 	import { History } from 'lucide-svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
+	import { twMerge } from 'tailwind-merge'
+	import { planBadge, PLAN_MODE_TEXT_COLOR } from '../planMode'
 
 	interface Props {
 		artifact: PersistedArtifact
 		store: SessionArtifactsStore
+		/** Version being viewed, or undefined for the current one. Owned by the caller — it
+		 * rides on the preview tab, so a reload restores what the reader was on, and a plan
+		 * card re-opening the version it proposed registers even when its tab is already
+		 * open and showing something else. */
+		pinned?: number
+		onPin: (version: number | undefined) => void
 	}
 
-	let { artifact, store }: Props = $props()
+	let { artifact, store, pinned, onPin }: Props = $props()
 
 	const latest = $derived(currentVersion(artifact))
 	// Nothing to pick between until a second version exists.
 	const hasHistory = $derived(latest > 1)
 
-	// undefined = following the current version. An explicit pick survives later edits, so
-	// the AI writing v8 does not yank the reader out of the v3 they chose to read.
-	let pinned = $state<number | undefined>(undefined)
 	let pinnedContent = $state<ArtifactVersion | undefined>(undefined)
-
-	// The store hands us a fresh object on every edit, so this effect reruns constantly.
-	// Compare the id against the last one seen: clearing on every rerun would drop the
-	// reader's pin the moment the assistant writes a new version.
-	let pinnedFor: string | undefined
-	$effect(() => {
-		if (artifact.id === pinnedFor) return
-		pinnedFor = artifact.id
-		pinned = undefined
-	})
 
 	$effect(() => {
 		const version = pinned
@@ -60,7 +56,7 @@
 			// Pruned out from under the pin (history is capped): fall back to current rather
 			// than showing an empty document.
 			if (!snapshot) {
-				pinned = undefined
+				onPin(undefined)
 				return
 			}
 			pinnedContent = snapshot
@@ -74,6 +70,14 @@
 
 	// Markdown is the only rendered kind in v1; anything else shows source only.
 	const canPreview = $derived(artifact.kind === 'md')
+	const isPlan = $derived(artifact.role === 'plan')
+	// Asked about the version on screen, not the document: the badge labels the text under it.
+	const approvedPlan = $derived(isApprovedPlan(artifact, shownVersion))
+	// A proposal the user has not decided on stands as the newest version, so say so where it
+	// cannot be scrolled past — with the version they did agree to one click away. Undefined
+	// when nothing here was ever approved: the `draft` badge is the whole story then, and
+	// there is no earlier plan to offer.
+	const approvedElsewhere = $derived(isPlan && !approvedPlan ? artifact.approvedVersion : undefined)
 	let showSource = $state(false)
 	const source = $derived(!canPreview || showSource)
 
@@ -97,17 +101,30 @@
 <div class="flex flex-col h-full bg-surface-tertiary">
 	<div class="flex items-center justify-between gap-2 px-8 py-2">
 		<div class="flex items-center gap-1.5 min-w-0 flex-1">
-			<FileText size={14} class="shrink-0 text-secondary" />
+			{#if isPlan}
+				<ClipboardList size={14} class={twMerge('shrink-0', PLAN_MODE_TEXT_COLOR)} />
+			{:else}
+				<FileText size={14} class="shrink-0 text-secondary" />
+			{/if}
 			<span class="truncate text-xs font-normal text-emphasis" title={shown.name}>
 				{shown.name}
 			</span>
+			{#if isPlan}
+				<!-- Sized against the title beside it, not the Copy button opposite: at the
+				     list's text-2xs it reads as heavy as the 12px name it annotates.
+				     `pt-px pb-0` is optical, not a typo: an all-caps word leaves the line
+				     box's descender space empty, so symmetric padding sits it 1px high. -->
+				<span
+					class={twMerge(
+						'shrink-0 rounded px-1 pt-px pb-0 text-3xs uppercase tracking-wide',
+						planBadge(approvedPlan).class
+					)}
+				>
+					{planBadge(approvedPlan).label}
+				</span>
+			{/if}
 			{#if hasHistory}
-				<ArtifactVersionPicker
-					{artifact}
-					{store}
-					selected={shownVersion}
-					onSelect={(v) => (pinned = v)}
-				/>
+				<ArtifactVersionPicker {artifact} {store} selected={shownVersion} onSelect={onPin} />
 			{/if}
 		</div>
 		<div class="flex items-center gap-2 shrink-0">
@@ -157,8 +174,25 @@
 				<TimeAgo date={new Date(pinnedContent.savedAt).toISOString()} compact /> ago
 			</span>
 			<div class="ml-auto shrink-0">
-				<Button unifiedSize="xs" variant="default" onClick={() => (pinned = undefined)}>
+				<Button unifiedSize="xs" variant="default" onClick={() => onPin(undefined)}>
 					Back to latest
+				</Button>
+			</div>
+		</div>
+	{:else if approvedElsewhere !== undefined}
+		<!-- Same bar as above rather than a second signal: both say "this is not the text you
+		     settled on", and they are mutually exclusive, so only one is ever on screen. -->
+		<div
+			class="flex items-center gap-2 px-8 py-1 text-2xs font-normal
+				bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300"
+		>
+			<ClipboardList size={12} class="shrink-0" />
+			<span class="truncate">
+				This revision is not approved · the plan you approved is v{approvedElsewhere}
+			</span>
+			<div class="ml-auto shrink-0">
+				<Button unifiedSize="xs" variant="default" onClick={() => onPin(approvedElsewhere)}>
+					View it
 				</Button>
 			</div>
 		</div>
