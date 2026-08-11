@@ -1,6 +1,9 @@
+// Keep this module a leaf: it holds AI model *state* only, and must not import the AI
+// client (`components/copilot/lib`) or anything under `components/copilot/chat` — those
+// import aiStore back, and such a cycle crashes the app once the bundler splits it across
+// chunks (docs/frontend-import-cycles.md; the build fails on the chunk cycle, not on this).
 import { writable, get } from 'svelte/store'
-import { workspaceAIClients } from './components/copilot/lib'
-import { type AIProviderModel, type AIProvider, WorkspaceService, type AIConfig } from './gen'
+import { type AIProviderModel, type AIProvider, type AIConfig } from './gen'
 import {
 	aiUserDisabled,
 	COPILOT_SESSION_MODEL_SETTING_NAME,
@@ -77,16 +80,10 @@ function dedupeModels(models: AIProviderModel[]): AIProviderModel[] {
 	})
 }
 
-export async function loadCopilot(workspace: string) {
-	workspaceAIClients.init(workspace)
-	try {
-		const info = await WorkspaceService.getCopilotInfo({ workspace })
-		setCopilotInfo(info)
-	} catch (err) {
-		setCopilotInfo({})
-		console.error('Could not get copilot info', err)
-	}
-}
+// The workspace copilotInfo currently reflects. A session send awaits this
+// matching its committed workspace so getCurrentModel() can't read the previous
+// workspace's provider/model while the scoped load is still in flight.
+export const copilotWorkspace = writable<string | undefined>(undefined)
 
 export function setCopilotInfo(aiConfig: AIConfig) {
 	if (Object.keys(aiConfig.providers ?? {}).length > 0) {

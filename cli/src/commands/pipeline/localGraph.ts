@@ -63,6 +63,10 @@ export type GraphRunnable = {
   // `buildMacroEdges` (the wasm asset parser emits neither the marker nor the
   // registry). Non-empty ⇒ definition-only node.
   macros?: { name: string; params?: string; is_table?: boolean }[];
+  // Set by the deployed graph on a dbt script: it owns a whole project, so the
+  // node counts models rather than reading as a single-output script. Never set
+  // locally — a dbt descriptor has no asset parser here.
+  dbt?: { model_count: number };
 };
 export type GraphEdge = {
   runnable_kind: string;
@@ -229,6 +233,7 @@ function commentPrefix(language: string): string {
     language === "ansible" ||
     language === "ruby" ||
     language === "rlang" ||
+    language === "dbt" ||
     language === "nu" ||
     language === "powershell"
   )
@@ -259,6 +264,7 @@ const NATIVE_KINDS = new Set([
   "email",
   "kafka",
   "mqtt",
+  "amqp",
   "nats",
   "postgres",
   "sqs",
@@ -299,13 +305,10 @@ function fallbackParse(content: string, language: string): ParseAssetsRaw {
     if (uri) {
       const prefix = uri[1].toLowerCase();
       const kind = prefix === "s3" ? "s3object" : prefix;
-      // Mirror Rust `parse_asset_syntax`: strip all leading slashes from S3 keys
-      // so `s3:///key` (default storage) and `s3://key` / DuckDB canonicalize
-      // to the same node id (and a canonical key never starts with `/`) —
-      // otherwise a go/bash fallback consumer's `// on s3:///x` would not
-      // connect to a wasm-inferred `x` producer.
-      const path = kind === "s3object" ? uri[2].replace(/^\/+/, "") : uri[2];
-      out.triggers!.push({ kind: "asset", asset_kind: kind, path });
+      // The suffix is kept verbatim (mirrors Rust `parse_asset_syntax`): an S3
+      // path encodes the storage, with a leading `/` for the workspace default
+      // (`s3:///key` → `/key`) vs `s3://secondary/key` → `secondary/key`.
+      out.triggers!.push({ kind: "asset", asset_kind: kind, path: uri[2] });
     } else if (NATIVE_KINDS.has(firstTok) && rest === firstTok) {
       // A native marker (`// on data_upload`) must stand alone: the canonical
       // parser rejects a marker line with trailing content (`// on data_upload
@@ -339,6 +342,72 @@ function recoverHeaderNativeTriggers(content: string, language: string): string[
 function normalizeRetry(retry: ParseAssetsRaw["retry"]): ParseAssetsRaw["retry"] {
   if (!retry?.delay) return retry;
   return { ...retry, delay: retry.delay.replace(/^delay=/, "") };
+}
+
+// Read-asset kinds whose read auto-derives a cascade trigger edge inside a
+// `// pipeline`. Mirror of backend `is_auto_trigger_kind` (windmill-common
+// assets.rs) / frontend `AUTO_TRIGGER_KINDS` (resolveGraph.ts) — ducklake
+// tables and s3 objects; resource/datatable/volume/table stay explicit-`// on`.
+// A local graph out of step with that set shows an edge the deploy will not
+// cascade along, and the generated pipeline docs then describe the wrong DAG.
+// `table` is excluded everywhere: a dbt run does not dispatch, and nothing else
+// writes a warehouse relation.
+const AUTO_TRIGGER_KINDS = new Set(["ducklake", "s3object"]);
+
+// Asset-URI prefixes accepted by `// mute <asset>`, in lockstep with the
+// canonical `parse_asset_syntax` / frontend `ASSET_PREFIXES`. Non-derivable
+// kinds are parsed too (their muted key simply never matches a derived edge),
+// so a mute line is never REinterpreted differently from the deploy path.
+const MUTE_ASSET_PREFIXES: [string, string][] = [
+  ["s3://", "s3object"],
+  ["res://", "resource"],
+  ["$res:", "resource"],
+  ["ducklake://", "ducklake"],
+  ["datatable://", "datatable"],
+  ["volume://", "volume"],
+];
+
+// `// mute <asset>` / `// mute all` from the LEADING comment header, as
+// `<kind>:<path>` keys. Parsed locally because the pinned wasm asset parser
+// predates the mute annotations; mirrors the canonical parsers (Rust
+// `parse_pipeline_annotations`, frontend parsePipelineAnnotations.ts): any of
+// the three comment prefixes is accepted regardless of language, blank lines
+// are skipped, scanning stops at the first non-comment line, and `mute` must
+// be a complete word (`// muted for now` never matches).
+export function parseMuteAnnotations(content: string): {
+  muteAll: boolean;
+  muted: Set<string>;
+} {
+  const muted = new Set<string>();
+  let muteAll = false;
+  for (const rawLine of content.split("\n")) {
+    const line = rawLine.trimStart();
+    if (line === "") continue;
+    let rest: string;
+    if (line.startsWith("//")) rest = line.slice(2);
+    else if (line.startsWith("--")) rest = line.slice(2);
+    else if (line.startsWith("#")) rest = line.slice(1);
+    else break;
+    rest = rest.trimStart();
+    if (!rest.startsWith("mute")) continue;
+    const after = rest.slice("mute".length);
+    if (after !== "" && !/^\s/.test(after)) continue;
+    const arg = after.trim();
+    if (arg === "all") {
+      muteAll = true;
+      continue;
+    }
+    for (const [prefix, kind] of MUTE_ASSET_PREFIXES) {
+      if (arg.startsWith(prefix)) {
+        // The suffix is kept verbatim, as in `parse_asset_syntax` — a muted
+        // `s3:///key` (default storage, path `/key`) only matches an inferred
+        // default-storage read of the same object.
+        muted.add(`${kind}:${arg.slice(prefix.length)}`);
+        break;
+      }
+    }
+  }
+  return { muteAll, muted };
 }
 
 // Comment prefix for `volume:` annotations. Deliberately NOT `commentPrefix`
@@ -490,6 +559,75 @@ export async function collectScripts(
   return out;
 }
 
+// The structural minimum the dbt filter needs. Declared instead of taking
+// `AssetGraph` so the bounded-cascade view of the same payload (`BCGraph`, a
+// narrower shape over identical JSON) passes through without a cast.
+type DbtFilterableGraph = {
+  runnables: { path: string; usage_kind: string; dbt?: unknown }[];
+  edges: { runnable_kind: string; runnable_path: string }[];
+  triggers: { runnable_kind: string; runnable_path: string }[];
+  macro_edges?: { lib_path: string; consumer_path: string }[];
+  test_edges?: {
+    producer_kind: string;
+    producer_path: string;
+    runnable_kind: string;
+    runnable_path: string;
+  }[];
+};
+
+/**
+ * The pipeline's view of a deployed graph whose folder also holds a dbt project.
+ *
+ * `/assets/graph` is asset-usage driven, not membership driven: it lists every
+ * script that reads or writes a relation, so a dbt script appears there like any
+ * producer. That is right for the endpoint — the node is what attributes a
+ * relation to what builds it — but a dbt project is not a pipeline, so it must
+ * not be rendered as one of its scripts. Mirrors the frontend's
+ * `hideDbtRunnables`; the local builder drops these nodes at the source.
+ *
+ * Its relations stay: they are what a downstream pipeline script reads.
+ */
+export function hideDbtRunnables<G extends DbtFilterableGraph>(graph: G): G {
+  // Keyed by `(usage_kind, path)`, the graph's identity for a runnable — a
+  // script and a flow may share a path, and keying on path alone would take the
+  // flow's node, edges and triggers down with the dbt script's.
+  const key = (usage_kind: string, path: string) => `${usage_kind}:${path}`;
+  const dbtKeys = new Set(
+    (graph.runnables ?? [])
+      .filter((r) => r.dbt)
+      .map((r) => key(r.usage_kind, r.path)),
+  );
+  if (dbtKeys.size === 0) return graph;
+  const kept = (usage_kind: string, path: string) =>
+    !dbtKeys.has(key(usage_kind, path));
+  return {
+    ...graph,
+    runnables: graph.runnables.filter((r) => kept(r.usage_kind, r.path)),
+    edges: graph.edges.filter((e) => kept(e.runnable_kind, e.runnable_path)),
+    triggers: graph.triggers.filter((t) =>
+      kept(t.runnable_kind, t.runnable_path),
+    ),
+    // A macro library is a script; a dbt script defines no macros, so neither
+    // end can be a flow.
+    ...(graph.macro_edges
+      ? {
+          macro_edges: graph.macro_edges.filter(
+            (m) => kept("script", m.lib_path) && kept("script", m.consumer_path),
+          ),
+        }
+      : {}),
+    ...(graph.test_edges
+      ? {
+          test_edges: graph.test_edges.filter(
+            (t) =>
+              kept(t.producer_kind, t.producer_path) &&
+              kept(t.runnable_kind, t.runnable_path),
+          ),
+        }
+      : {}),
+  };
+}
+
 // Build the full pipeline asset-graph from local files in `f/<folder>/`.
 // Only `// pipeline` scripts become graph nodes (pipeline membership), mirroring
 // the deployed graph endpoint. Returns the graph plus the in-pipeline scripts'
@@ -557,6 +695,11 @@ export async function buildLocalPipelineGraph(args: {
       });
       continue;
     }
+    // A dbt project is not a data pipeline: the deploy never marks a dbt script
+    // `auto_kind='pipeline'` and the pipeline canvas drops its node, so the
+    // local graph must not invent one. Its models don't belong here either —
+    // they come from the manifest the deploy derives, not from the descriptor.
+    if (s.language === "dbt") continue;
     if (!out.in_pipeline) continue; // not a pipeline member
     if (out.data_tests && out.data_tests.length > 0) {
       dataTestsByPath.set(s.path, out.data_tests);
@@ -684,6 +827,49 @@ export async function buildLocalPipelineGraph(args: {
         runnable_kind: "script",
         runnable_path: s.path,
       });
+    }
+    // Auto-derived cascade edges (backend `derive_pipeline_asset_trigger_refs`,
+    // frontend `deriveAutoAssetTriggers`): a pipeline script's read-only
+    // ducklake/s3 input wires its cascade trigger straight from the body read,
+    // so `// on <asset>` is only needed for edges inference can't see. Skipped:
+    // assets this script also writes — including the `// materialize` target and
+    // its scd2 `_current` companion, whose writes the body SELECT doesn't
+    // express — plus `// mute <asset>` opt-outs and explicit `// on` (which wins
+    // the dedup); `// mute all` opts the script out of derivation entirely.
+    // Ambiguous access (no `access_type`) fails safe and derives nothing.
+    const mute = parseMuteAnnotations(s.content);
+    if (!mute.muteAll) {
+      const skip = new Set<string>(mute.muted);
+      for (const a of out.assets ?? []) {
+        if (a.access_type === "w" || a.access_type === "rw") {
+          skip.add(`${a.kind}:${a.path}`);
+        }
+      }
+      if (mat) {
+        skip.add(`${mat.target_kind}:${mat.target_path}`);
+        if (mat.scd2 && !mat.manual) {
+          skip.add(`${mat.target_kind}:${mat.target_path}_current`);
+        }
+      }
+      for (const t of out.triggers ?? []) {
+        if (t.kind === "asset") {
+          const at = t as { kind: "asset"; asset_kind: string; path: string };
+          skip.add(`${at.asset_kind}:${at.path}`);
+        }
+      }
+      for (const a of out.assets ?? []) {
+        if (a.access_type !== "r" || !AUTO_TRIGGER_KINDS.has(a.kind)) continue;
+        const key = `${a.kind}:${a.path}`;
+        if (skip.has(key)) continue;
+        skip.add(key);
+        triggers.push({
+          trigger_kind: "asset",
+          asset_kind: a.kind,
+          asset_path: a.path,
+          runnable_kind: "script",
+          runnable_path: s.path,
+        });
+      }
     }
   }
 

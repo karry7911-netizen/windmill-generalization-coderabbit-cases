@@ -1,8 +1,10 @@
 <script lang="ts">
-	import { Sparkles, Plus, List, Ban, ExternalLinkIcon } from 'lucide-svelte'
+	import { Sparkles, Plus, List, Ban, ExternalLinkIcon, Loader2 } from 'lucide-svelte'
 	import type { Policy } from '$lib/gen'
-	import { userStore, workspaceStore } from '$lib/stores'
+	import { superadmin, userStore, workspaceStore } from '$lib/stores'
+	import { base } from '$lib/base'
 	import { sendUserToast } from '$lib/toast'
+	import { getRawAppOperatingWorkspace } from './rawAppWorkspace'
 	import Modal from '$lib/components/common/modal/Modal.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
@@ -12,7 +14,8 @@
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import { Alert } from '$lib/components/common'
 	import { AIBtnClasses } from '$lib/components/copilot/chat/AIButtonStyle'
-	import { copilotInfo } from '$lib/aiStore'
+	import { copilotInfo, copilotWorkspace } from '$lib/aiStore'
+	import { loadCopilot } from '$lib/components/copilot/loadCopilot'
 	import { react18Template, react19Template, svelte5Template } from './templates'
 	import type { Runnable } from './rawAppPolicy'
 	import { type DataTableRef, type RawAppData, formatDataTableRef } from './dataTableRefUtils'
@@ -60,8 +63,14 @@
 	let preWhitelistedTables = $state<DataTableRef[]>([])
 	let dataTableDrawer: RawAppDataTableDrawer | undefined = $state()
 
-	const datatables = createDatatablesResource(() => $workspaceStore)
-	const schemas = createSchemasResource(() => selectedDatatable)
+	const getOpWs = getRawAppOperatingWorkspace()
+	let opWs = $derived(getOpWs?.() ?? $workspaceStore)
+
+	const datatables = createDatatablesResource(() => opWs)
+	const schemas = createSchemasResource(
+		() => selectedDatatable,
+		() => opWs
+	)
 
 	const availableDatatables = $derived(datatables.current)
 	const availableSchemas = $derived(schemas.current)
@@ -110,16 +119,28 @@
 	)
 
 	const hasNoDatatables = $derived(availableDatatables?.length === 0)
-	const isAiEnabled = $derived($copilotInfo.enabled)
+
+	// copilotInfo is a global that stays empty until some ancestor's fetch lands, so
+	// `enabled` alone cannot tell "no providers" from "not loaded yet" and the modal
+	// would announce AI as unconfigured while it is merely unknown. Gate on the
+	// config describing opWs, and load it here so the claim owns its own evidence.
+	const aiConfigLoaded = $derived(!!opWs && $copilotWorkspace === opWs)
+	const isAiEnabled = $derived(aiConfigLoaded && $copilotInfo.enabled)
+
+	$effect(() => {
+		if (open && opWs && !aiConfigLoaded) {
+			loadCopilot(opWs)
+		}
+	})
 
 	async function start(withPrompt: boolean) {
 		const template = templates[selectedTemplateIndex]
 
-		if (schemaMode === 'new' && newSchemaName && selectedDatatable && $workspaceStore) {
+		if (schemaMode === 'new' && newSchemaName && selectedDatatable && opWs) {
 			try {
 				const { dbSchemaOpsWithPreviewScripts } = await import('$lib/components/dbOps')
 				const dbOps = dbSchemaOpsWithPreviewScripts({
-					workspace: $workspaceStore,
+					workspace: opWs,
 					input: {
 						type: 'database',
 						resourceType: 'postgresql',
@@ -327,17 +348,39 @@
 					<span class="text-xs font-normal text-tertiary">(optional)</span>
 				</h2>
 
-				{#if !isAiEnabled}
-					<Alert type="info" title="AI is not configured for this workspace.">
+				{#if !aiConfigLoaded}
+					<div class="flex items-center gap-2 text-xs text-tertiary">
+						<Loader2 size={14} class="animate-spin" />
+						Loading AI settings...
+					</div>
+				{:else if !isAiEnabled}
+					<Alert type="info" title="AI is not configured.">
 						You can still create an app manually but using AI is highly recommended.
 						<br />
 						{#if $userStore?.is_admin}
 							Configure AI in
 							<a
-								href="/workspace_settings?tab=ai"
+								href="{base}/workspace_settings?tab=ai"
 								target="_blank"
 								class="inline-flex items-center gap-1 font-semibold"
 								>workspace settings <ExternalLinkIcon size={16} />
+							</a>
+							{#if $superadmin}
+								or
+								<a
+									href="{base}/?workspace=admins#superadmin-settings"
+									target="_blank"
+									class="inline-flex items-center gap-1 font-semibold"
+									>instance settings <ExternalLinkIcon size={16} />
+								</a>
+							{/if} to enable this feature.
+						{:else if $superadmin}
+							Configure AI in
+							<a
+								href="{base}/?workspace=admins#superadmin-settings"
+								target="_blank"
+								class="inline-flex items-center gap-1 font-semibold"
+								>instance settings <ExternalLinkIcon size={16} />
 							</a> to enable this feature.
 						{:else}
 							Ask your workspace admin to configure AI in workspace settings to enable this feature.

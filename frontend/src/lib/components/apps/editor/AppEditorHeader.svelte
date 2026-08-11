@@ -79,7 +79,7 @@
 	import AppEditorHeaderDeploy from './AppEditorHeaderDeploy.svelte'
 	import { computeSecretUrl } from './appDeploy.svelte'
 	import { updatePolicy } from './appPolicy'
-	import { buildForkEditUrl, editInForkAllowed, editInForkLabel } from '$lib/utils/editInFork'
+	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
 
 	interface Props {
@@ -465,6 +465,28 @@
 		}
 	}
 
+	/** Flush the pending autosave (also covers the toggle-off parked case).
+	 * Returns whether there was a draft to flush — false in the AI session pane,
+	 * which owns no handle. */
+	function flushDraft(): boolean {
+		if (inSessionPane || !$workspaceStore || !userDraftPath) return false
+		void UserDraftDbSyncer.flush({
+			workspace: $workspaceStore,
+			itemKind: 'app',
+			path: userDraftPath
+		})
+		return true
+	}
+
+	// Monaco swallows the keydown, so an inline script or template editor with
+	// focus never reaches the window handler below; Editor/SimpleEditor/
+	// TemplateEditor re-broadcast it (untyped event, hence the manual listener).
+	$effect(() => {
+		const onMonacoSave = () => void flushDraft()
+		window.addEventListener('wm-monaco-save-shortcut', onMonacoSave)
+		return () => window.removeEventListener('wm-monaco-save-shortcut', onMonacoSave)
+	})
+
 	let lock = false
 	function onKeyDown(event: KeyboardEvent) {
 		if (lock) return
@@ -492,17 +514,12 @@
 				}
 				break
 			case 's':
-				if (event.ctrlKey || event.metaKey) {
+				// Shift excluded: the switch lowercases so Ctrl+Shift+S lands here
+				// too, and swallowing it would steal the browser/OS shortcut.
+				// Swallowed only when there is a draft to flush, so the contexts
+				// that can't act on it (AI session pane) leave the key alone.
+				if ((event.ctrlKey || event.metaKey) && !event.shiftKey && flushDraft()) {
 					event.preventDefault()
-					// Flush the pending autosave (also covers the toggle-off parked
-					// case); no-op in the AI session pane (no handle there).
-					if (!inSessionPane && $workspaceStore && userDraftPath) {
-						void UserDraftDbSyncer.flush({
-							workspace: $workspaceStore,
-							itemKind: 'app',
-							path: userDraftPath
-						})
-					}
 				}
 				break
 			// case 'ArrowDown': {
@@ -599,15 +616,6 @@
 				window.open(computeSecretUrl(secretUrl), '_blank')
 			}
 		},
-		// {
-		// 	displayName: 'Publish to Hub',
-		// 	icon: faGlobe,
-		// 	action: () => {
-		// 		const url = appToHubUrl(toStatic($app, $staticExporter, $summary, $hubBaseUrlStore))
-		// 		window.open(url.toString(), '_blank')
-		// 	}
-		// },
-
 		{
 			displayName: 'App inputs',
 			icon: FormInput,
@@ -908,15 +916,22 @@
 	bind:clientWidth={topbarWidth}
 	class="flex flex-row justify-between gap-2 gap-y-2 px-2 items-center overflow-y-visible overflow-x-auto max-h-12 h-12 shrink-0"
 >
-	<div class="flex flex-row gap-2 items-center min-w-[200px]">
-		<EditorHeader
-			bind:summary={$summary}
-			bind:path={newEditedPath}
-			savedPath={$appPath || newPath || undefined}
-			kind="app"
-			onNavigate={(item) => (onNavigate ? onNavigate(item) : goto(editPathFor(item)))}
-		/>
-		<div class="flex gap-2 {compactTopbar ? 'hidden' : ''}">
+	<!-- Identity block shrinks/truncates first (min-w-0) so the cloud indicator
+	     and the pinned action groups (shrink-0 below) stay visible on narrow
+	     widths instead of the breadcrumb overflowing and hiding them. Kept at
+	     min-w-0 (not flex-1) so justify-between still positions the panel-hide
+	     buttons between the identity and the actions. -->
+	<div class="flex flex-row gap-2 items-center min-w-0">
+		<div class="min-w-0 overflow-hidden">
+			<EditorHeader
+				bind:summary={$summary}
+				bind:path={newEditedPath}
+				savedPath={$appPath || newPath || undefined}
+				kind="app"
+				onNavigate={(item) => (onNavigate ? onNavigate(item) : goto(editPathFor(item)))}
+			/>
+		</div>
+		<div class="flex gap-2 shrink-0 {compactTopbar ? 'hidden' : ''}">
 			{#if $app}
 				<ToggleButtonGroup
 					selected={$app.fullscreen ? 'true' : 'false'}
@@ -1033,7 +1048,7 @@
 	</div>
 
 	{#if $mode !== 'preview'}
-		<div class="flex gap-1">
+		<div class="flex gap-1 shrink-0">
 			<HideButton
 				direction="left"
 				hidden={leftPanelHidden}
@@ -1069,10 +1084,12 @@
 			/>
 		</div>
 	{/if}
-	{#if $enterpriseLicense && $appPath != ''}
-		<Awareness />
+	{#if $enterpriseLicense && $appPath != '' && !inSessionPane}
+		<div class="shrink-0">
+			<Awareness />
+		</div>
 	{/if}
-	<div class="flex flex-row gap-2 justify-end items-center overflow-visible">
+	<div class="flex flex-row gap-2 justify-end items-center overflow-visible shrink-0">
 		<div class="relative">
 			<Dropdown items={moreItems} />
 			{#if $tutorialsToDo.includes(getTutorialIndex('backgroundrunnables')) || $tutorialsToDo.includes(getTutorialIndex('connection'))}
@@ -1142,7 +1159,7 @@
 									{
 										label: editInForkLabel($workspaceStore, $userWorkspaces),
 										onClick: () => {
-											window.open(buildForkEditUrl('app', $appPath))
+											openEditInFork('app', $appPath, $workspaceStore)
 										}
 									}
 								]

@@ -17,6 +17,9 @@ import {
 export type GraphDraft = {
 	script: { content: string }
 	outputAssets?: Array<{ kind: AssetKind; path: string }>
+	/** Reads captured on pane teardown. `undefined` = not captured (legacy
+	 * bundle) → fall back to the session cache; `[]` = authoritative none. */
+	inputAssets?: Array<{ kind: AssetKind; path: string }>
 }
 
 export type ResolveGraphInput = {
@@ -72,8 +75,24 @@ function persistedNativeKinds(base: AssetGraphResponse, path: string): Set<strin
 
 // Read-asset kinds that auto-derive a cascade trigger edge inside a
 // `// pipeline`. Mirror of the backend `is_auto_trigger_kind`
-// (windmill-common assets.rs) — ducklake tables and s3 objects only.
+// (windmill-common assets.rs): ducklake tables and s3 objects.
+//
+// `table` is excluded there and must stay excluded here: dbt is the only
+// producer of a warehouse relation and a dbt run does not dispatch, so an edge
+// derived from one draws a cascade arrow the deploy will never fire.
 const AUTO_TRIGGER_KINDS: ReadonlySet<AssetKind> = new Set(['ducklake', 's3object'])
+
+/** Whether a subscription on this kind can ever fire once deployed.
+ *
+ * A `dbt://` one cannot: dbt is the only producer of a warehouse relation and
+ * a dbt run does not dispatch, so the deploy refuses `// on dbt://…` outright
+ * (`scripts.rs`). The editor must not draw an arrow the deploy will reject —
+ * applied to the EXPLICIT overlays; auto-derivation is already scoped by
+ * `AUTO_TRIGGER_KINDS`. Parsing is left alone so the Rust-parity test still
+ * compares like for like. */
+function canTrigger(kind: AssetKind): boolean {
+	return kind !== 'dbt'
+}
 
 /** `kind:path` refs of a script's `// materialize` write target(s) (base +
  *  the scd2 `<dim>_current` companion), which the body `SELECT` doesn't express. */
@@ -362,7 +381,7 @@ function makeContext(input: ResolveGraphInput): ResolveContext {
 	const liveRefKeys = new Set<string>()
 	if (openIsSavedEdit) {
 		if (liveAnnotations.scriptPath === openPath) {
-			for (const a of liveAnnotations.annotations.triggerAssets)
+			for (const a of liveAnnotations.annotations.triggerAssets.filter((a) => canTrigger(a.kind)))
 				liveRefKeys.add(`${a.kind}:${a.path}`)
 			// The `// materialize <asset>` target is a declared *output*, but it
 			// lives in an annotation (not the SQL body), so neither triggerAssets
@@ -409,6 +428,95 @@ function seedAccumulator(input: ResolveGraphInput, ctx: ResolveContext): Accumul
 }
 
 /**
+ * The write output(s) a `// materialize <asset>` annotation declares: the
+ * target itself, plus — for a managed scd2 materialize — the `<dim>_current`
+ * companion view (mirrors the deploy path), so a consumer of only the view
+ * links back to this producer instead of orphaning.
+ */
+function materializeOuts(
+	parsed: PipelineAnnotations
+): Array<{ kind: AssetKind; path: string; derivedFrom?: string }> {
+	if (!parsed.materialize) return []
+	const outs: Array<{ kind: AssetKind; path: string; derivedFrom?: string }> = [
+		{ kind: parsed.materialize.targetKind, path: parsed.materialize.targetPath }
+	]
+	const currentPath = scd2CurrentTargetPath(parsed.materialize)
+	if (currentPath) {
+		outs.push({
+			kind: parsed.materialize.targetKind,
+			path: currentPath,
+			derivedFrom: parsed.materialize.targetPath
+		})
+	}
+	return outs
+}
+
+/** Add an output asset node + unsaved write edge for `runnablePath`, deduped
+ *  against the assets/edges already accumulated (base survivors included). */
+function pushWriteOut(
+	acc: Accumulator,
+	runnablePath: string,
+	out: { kind: AssetKind; path: string; derivedFrom?: string }
+) {
+	const existing = acc.assets.find((a) => a.kind === out.kind && a.path === out.path)
+	if (!existing) {
+		acc.assets.push({
+			kind: out.kind,
+			path: out.path,
+			...(out.derivedFrom ? { derived_from: out.derivedFrom } : {})
+		})
+	} else if (out.derivedFrom && existing.derived_from == undefined) {
+		existing.derived_from = out.derivedFrom
+	}
+	const hasWriteEdge = acc.edges.some(
+		(e) =>
+			e.runnable_kind === 'script' &&
+			e.runnable_path === runnablePath &&
+			e.asset_kind === out.kind &&
+			e.asset_path === out.path &&
+			(e.access_type === 'w' || e.access_type === 'rw')
+	)
+	if (hasWriteEdge) return
+	acc.edges.push({
+		runnable_path: runnablePath,
+		runnable_kind: 'script',
+		asset_kind: out.kind,
+		asset_path: out.path,
+		access_type: 'w',
+		unsaved: true
+	})
+}
+
+/** Add an input asset node + unsaved read edge for `runnablePath`, deduped
+ *  against the assets/edges already accumulated. */
+function pushReadIn(
+	acc: Accumulator,
+	runnablePath: string,
+	inp: { kind: AssetKind; path: string }
+) {
+	if (!acc.assets.some((a) => a.kind === inp.kind && a.path === inp.path)) {
+		acc.assets.push({ kind: inp.kind, path: inp.path })
+	}
+	const hasReadEdge = acc.edges.some(
+		(e) =>
+			e.runnable_kind === 'script' &&
+			e.runnable_path === runnablePath &&
+			e.asset_kind === inp.kind &&
+			e.asset_path === inp.path &&
+			(e.access_type === 'r' || e.access_type === 'rw')
+	)
+	if (hasReadEdge) return
+	acc.edges.push({
+		runnable_path: runnablePath,
+		runnable_kind: 'script',
+		asset_kind: inp.kind,
+		asset_path: inp.path,
+		access_type: 'r',
+		unsaved: true
+	})
+}
+
+/**
  * Every draft contributes: a runnable, output asset(s), a write edge, live
  * read lineage for the active draft, plus its seeded asset/native triggers
  * (template includes `// on schedule …` by default). Iterates the whole
@@ -416,10 +524,17 @@ function seedAccumulator(input: ResolveGraphInput, ctx: ResolveContext): Accumul
  */
 function seedDraftOverlays(acc: Accumulator, input: ResolveGraphInput) {
 	const { base, drafts, liveBodyAssets, inferredReadsByPath, inferredWritesByPath } = input
-	const { runnables, assets, edges, extraTriggers } = acc
+	const { runnables, assets, extraTriggers } = acc
 
 	for (const [path, d] of drafts) {
-		const parsed = parsePipelineAnnotations(d.script.content)
+		// The open draft's annotations come from the live buffer, not the draft
+		// snapshot — the snapshot only syncs on pane teardown, so parsing it here
+		// would pin annotation-derived outputs (`// materialize` target, badges)
+		// to their pre-edit values until the user clicks away.
+		const parsed =
+			path === input.liveAnnotations.scriptPath
+				? input.liveAnnotations.annotations
+				: parsePipelineAnnotations(d.script.content)
 		// For the open script, fold in the WASM-inferred column lineage (DuckDB
 		// SQL AST) under the same annotation-wins precedence the backend applies
 		// on deploy, so the live preview matches what deploys. Only the open
@@ -490,92 +605,27 @@ function seedDraftOverlays(acc: Accumulator, input: ResolveGraphInput) {
 			writeOuts.push(...d.outputAssets)
 		}
 		// `// materialize <asset>` declares a write output via annotation, not
-		// the SQL body, so the body-inference tiers above miss it. Add it from
-		// the live-parsed annotations so an edited materialize script keeps its
-		// output edge (the loop below dedups against existing assets/edges). A
-		// managed scd2 materialize also produces the `<dim>_current` companion
-		// view — add it too (mirrors the deploy path) so a draft consuming only
-		// the view links back to this producer instead of orphaning.
-		if (parsed.materialize) {
-			writeOuts.push({
-				kind: parsed.materialize.targetKind,
-				path: parsed.materialize.targetPath
-			})
-			const currentPath = scd2CurrentTargetPath(parsed.materialize)
-			if (currentPath) {
-				writeOuts.push({
-					kind: parsed.materialize.targetKind,
-					path: currentPath,
-					derivedFrom: parsed.materialize.targetPath
-				})
-			}
-		}
+		// the SQL body, so the body-inference tiers above miss it (pushWriteOut
+		// dedups against existing assets/edges).
+		writeOuts.push(...materializeOuts(parsed))
 		for (const out of writeOuts) {
-			const existing = assets.find((a) => a.kind === out.kind && a.path === out.path)
-			if (!existing) {
-				assets.push({
-					kind: out.kind,
-					path: out.path,
-					...(out.derivedFrom ? { derived_from: out.derivedFrom } : {})
-				})
-			} else if (out.derivedFrom && existing.derived_from == undefined) {
-				existing.derived_from = out.derivedFrom
-			}
-			// Dedup against edges already in the overlay (this draft's base
-			// edges were dropped above, so this only guards against duplicate
-			// writeOuts entries — not against the persisted version).
-			const hasWriteEdge = edges.some(
-				(e) =>
-					e.runnable_kind === 'script' &&
-					e.runnable_path === path &&
-					e.asset_kind === out.kind &&
-					e.asset_path === out.path &&
-					(e.access_type === 'w' || e.access_type === 'rw')
-			)
-			if (hasWriteEdge) continue
-			edges.push({
-				runnable_path: path,
-				runnable_kind: 'script',
-				asset_kind: out.kind,
-				asset_path: out.path,
-				access_type: 'w',
-				unsaved: true
-			})
+			pushWriteOut(acc, path, out)
 		}
-		// Live read lineage for the active draft (body reads like loadS3File /
-		// SELECT). Only the open draft has live-inferred assets; inactive drafts
-		// fall back to their `// on <asset>` annotations below for inputs. Without
-		// this, dropping the persisted base edges above would lose the input
-		// edges of a saved script the moment the user starts editing it.
-		if (liveForThisDraft) {
-			for (const inp of extractReads(liveBodyAssets.assets)) {
-				if (!assets.some((a) => a.kind === inp.kind && a.path === inp.path)) {
-					assets.push({ kind: inp.kind, path: inp.path })
-				}
-				const hasReadEdge = edges.some(
-					(e) =>
-						e.runnable_kind === 'script' &&
-						e.runnable_path === path &&
-						e.asset_kind === inp.kind &&
-						e.asset_path === inp.path &&
-						(e.access_type === 'r' || e.access_type === 'rw')
-				)
-				if (hasReadEdge) continue
-				edges.push({
-					runnable_path: path,
-					runnable_kind: 'script',
-					asset_kind: inp.kind,
-					asset_path: inp.path,
-					access_type: 'r',
-					unsaved: true
-				})
-			}
+		// Read lineage: live inference for the open draft, the captured
+		// `inputAssets` snapshot for inactive ones (with the session cache as a
+		// legacy fallback). Without the inactive tier, merely selecting another
+		// node would drop this draft's input edges from the canvas.
+		const draftReads = liveForThisDraft
+			? extractReads(liveBodyAssets.assets)
+			: (d.inputAssets ?? inferredReadsByPath.get(path) ?? [])
+		for (const inp of draftReads) {
+			pushReadIn(acc, path, inp)
 		}
 		// Seed trigger edges from the draft's template so the graph stays
 		// stable when the user clicks off this draft. Live annotations
 		// (below) take over for the currently-open draft so keystroke
 		// edits still update in real time.
-		for (const a of parsed.triggerAssets) {
+		for (const a of parsed.triggerAssets.filter((a) => canTrigger(a.kind))) {
 			extraTriggers.push({
 				trigger_kind: 'asset',
 				asset_kind: a.kind,
@@ -592,17 +642,14 @@ function seedDraftOverlays(acc: Accumulator, input: ResolveGraphInput) {
 			if (!hasTriggerAsset) assets.push({ kind: a.kind, path: a.path })
 		}
 		// Auto-derived cascade edges (backend parity): a ducklake/s3 read wires
-		// the edge from the body alone. Reads/writes come from the active draft's
-		// live inference, else the sticky session cache. The open buffer's derived
-		// edges are re-computed authoritatively in applyLiveBufferOverlay (which
-		// strips this path's seeded triggers first), same as the explicit `// on`
-		// triggers above.
-		const draftReads = liveForThisDraft
-			? extractReads(liveBodyAssets.assets)
-			: (inferredReadsByPath.get(path) ?? [])
+		// the edge from the body alone. Reads reuse the tier above; writes come
+		// from the active draft's live inference, else the captured snapshot /
+		// session cache. The open buffer's derived edges are re-computed
+		// authoritatively in applyLiveBufferOverlay (which strips this path's
+		// seeded triggers first), same as the explicit `// on` triggers above.
 		const draftWrites = liveForThisDraft
 			? extractWrites(liveBodyAssets.assets)
-			: (inferredWritesByPath.get(path) ?? [])
+			: (d.outputAssets ?? inferredWritesByPath.get(path) ?? [])
 		for (const a of deriveAutoAssetTriggers(draftReads, draftWrites, parsed)) {
 			extraTriggers.push({
 				trigger_kind: 'asset',
@@ -657,7 +704,7 @@ function applyLiveBufferOverlay(acc: Accumulator, input: ResolveGraphInput, ctx:
 	for (let i = extraTriggers.length - 1; i >= 0; i--) {
 		if (extraTriggers[i].runnable_path === livePath) extraTriggers.splice(i, 1)
 	}
-	for (const a of liveAnnotations.annotations.triggerAssets) {
+	for (const a of liveAnnotations.annotations.triggerAssets.filter((a) => canTrigger(a.kind))) {
 		const key = `${a.kind}:${a.path}`
 		if (assetKeys.has(key)) continue
 		extraTriggers.push({
@@ -697,6 +744,25 @@ function applyLiveBufferOverlay(acc: Accumulator, input: ResolveGraphInput, ctx:
 			})
 			if (!assets.some((x) => x.kind === a.kind && x.path === a.path)) {
 				assets.push({ kind: a.kind, path: a.path })
+			}
+		}
+	}
+	// Lineage overlay for an open SAVED script. seedDraftOverlays owns drafts,
+	// but a deployed script's unsaved edits are only promoted to a draft on
+	// pane teardown — until then the buffer's lineage lives here. staleForOpen
+	// already dropped the base edges the buffer no longer references; this adds
+	// the ones it now does. Without it, retargeting `// materialize` (or a body
+	// write/read) shows no output edge until the user clicks away.
+	if (!ctx.draftedPaths.has(livePath)) {
+		for (const out of materializeOuts(liveAnnotations.annotations)) {
+			pushWriteOut(acc, livePath, out)
+		}
+		if (input.liveBodyAssets.scriptPath === livePath) {
+			for (const out of extractWrites(input.liveBodyAssets.assets)) {
+				pushWriteOut(acc, livePath, out)
+			}
+			for (const inp of extractReads(input.liveBodyAssets.assets)) {
+				pushReadIn(acc, livePath, inp)
 			}
 		}
 	}
@@ -748,7 +814,7 @@ function crossCheckSweptScripts(acc: Accumulator, input: ResolveGraphInput) {
  * changes — not just while selected.
  */
 function overlayInferredLineage(acc: Accumulator, input: ResolveGraphInput) {
-	const { base, drafts, inferredWritesByPath, inferredReadsByPath } = input
+	const { drafts, inferredWritesByPath, inferredReadsByPath } = input
 	const { assets, edges } = acc
 
 	const overlayLineage = (
@@ -757,19 +823,21 @@ function overlayInferredLineage(acc: Accumulator, input: ResolveGraphInput) {
 	) => {
 		for (const [scriptPath, refs] of byPath) {
 			if (drafts.has(scriptPath)) continue
-			const persisted = new Set(
-				base.edges
-					.filter(
-						(e) =>
-							e.runnable_path === scriptPath &&
-							e.runnable_kind === 'script' &&
-							(e.access_type === access || e.access_type === 'rw')
-					)
-					.map((e) => `${e.asset_kind}:${e.asset_path}`)
-			)
 			for (const a of refs) {
-				const key = `${a.kind}:${a.path}`
-				if (persisted.has(key)) continue
+				// Dedup against the ACCUMULATED edges, not just base: for the open
+				// script these same refs may already be overlaid by
+				// applyLiveBufferOverlay (which feeds the maps on the route page),
+				// and a duplicate would collide on the canvas's endpoint-derived
+				// edge ids.
+				const hasEdge = edges.some(
+					(e) =>
+						e.runnable_path === scriptPath &&
+						e.runnable_kind === 'script' &&
+						e.asset_kind === a.kind &&
+						e.asset_path === a.path &&
+						(e.access_type === access || e.access_type === 'rw')
+				)
+				if (hasEdge) continue
 				if (!assets.some((x) => x.kind === a.kind && x.path === a.path)) {
 					assets.push({ kind: a.kind, path: a.path })
 				}
@@ -786,4 +854,61 @@ function overlayInferredLineage(acc: Accumulator, input: ResolveGraphInput) {
 	}
 	overlayLineage(inferredWritesByPath, 'w')
 	overlayLineage(inferredReadsByPath, 'r')
+}
+
+
+/** dbt project ↔ relation association, for a graph that does NOT draw it.
+ *
+ * A dbt script owns every relation of its project, so drawing one edge per
+ * model buries the lineage that matters — `ref()` between models, and native
+ * consumers — under a fan-out that grows with the project. The canvas suppresses
+ * those edges and conveys the association through the model's badge instead:
+ * `ownerByAsset` powers badge → project, `writesByOwner` powers project →
+ * the transforms it materializes (its sources are inputs, not transforms).
+ *
+ * Only the DRAWING is dropped. The producer rows these are derived from still
+ * answer "who produced this".
+ */
+export function dbtAssociations(
+	runnables: Array<{ usage_kind: string; path: string; dbt?: unknown }>,
+	edges: Array<{
+		runnable_kind: string
+		runnable_path: string
+		asset_kind: string
+		asset_path: string
+		access_type?: string | null
+	}>
+): { ownerByAsset: Map<string, string>; writesByOwner: Map<string, Set<string>> } {
+	const dbtRunnableIds = new Set(
+		runnables.filter((r) => r.dbt).map((r) => `${r.usage_kind}:${r.path}`)
+	)
+	const ownerByAsset = new Map<string, string>()
+	const writesByOwner = new Map<string, Set<string>>()
+	// Candidates per relation, kept apart so the choice does not depend on the
+	// order the edges arrive in. Two things decide it: a project that WRITES a
+	// relation outranks one that merely declares it as a SOURCE, and among
+	// several writers — which the backend permits, two selections of one project
+	// materializing the same model — the smallest id wins. Anything less makes
+	// the badge lead somewhere else between two loads of the same graph.
+	const writersByAsset = new Map<string, string[]>()
+	const readersByAsset = new Map<string, string[]>()
+	for (const e of edges) {
+		const runnableId = `${e.runnable_kind}:${e.runnable_path}`
+		if (!dbtRunnableIds.has(runnableId)) continue
+		const assetId = `asset:${e.asset_kind}:${e.asset_path}`
+		const writes = e.access_type === 'w' || e.access_type === 'rw'
+		const into = writes ? writersByAsset : readersByAsset
+		let candidates = into.get(assetId)
+		if (!candidates) into.set(assetId, (candidates = []))
+		candidates.push(runnableId)
+		if (writes) {
+			let set = writesByOwner.get(runnableId)
+			if (!set) writesByOwner.set(runnableId, (set = new Set()))
+			set.add(assetId)
+		}
+	}
+	for (const [assetId, candidates] of [...readersByAsset, ...writersByAsset]) {
+		ownerByAsset.set(assetId, [...candidates].sort()[0])
+	}
+	return { ownerByAsset, writesByOwner }
 }

@@ -3,7 +3,11 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { buildLocalPipelineGraph } from "../src/commands/pipeline/localGraph.ts";
+import {
+  buildLocalPipelineGraph,
+  hideDbtRunnables,
+  parseMuteAnnotations,
+} from "../src/commands/pipeline/localGraph.ts";
 
 // Build a throwaway workspace tree with `f/<folder>/<file>` scripts and a
 // wmill.yaml at the root, then assert the graph the wasm-backed builder derives.
@@ -290,6 +294,121 @@ test("HD-2: an scd2 `history` producer writes both `<dim>` and `<dim>_current` s
   );
 });
 
+test("auto-derived cascade triggers: a body ducklake read wires the edge, incl. the scd2 `_current` view", async () => {
+  // Backend parity (#9963 `derive_pipeline_asset_trigger_refs`): inside a
+  // `// pipeline`, a read-only ducklake/s3 body read derives its cascade
+  // trigger — no `// on` needed. The scd2 `_current` companion is both written
+  // by the producer AND a derivable read for its consumer, so the full chain
+  // stg → dim → consumer must connect without a single explicit trigger.
+  await withFolder(
+    {
+      "stg.duckdb.sql":
+        `-- pipeline\n-- materialize ducklake://main/stg\nSELECT 1 AS id;\n`,
+      "dim.duckdb.sql":
+        `-- pipeline\n-- materialize ducklake://main/dim key=id history\nATTACH 'ducklake' AS dl;\nUSE dl;\nSELECT * FROM stg;\n`,
+      "consume.duckdb.sql":
+        `-- pipeline\nATTACH 'ducklake' AS dl;\nUSE dl;\nSELECT * FROM dim_current;\n`,
+    },
+    async (root, folder) => {
+      const { graph } = await buildLocalPipelineGraph({ root, folder, defaultTs: "bun" });
+      const ats = graph.triggers.filter((t) => t.trigger_kind === "asset") as Extract<
+        (typeof graph.triggers)[number],
+        { trigger_kind: "asset" }
+      >[];
+      expect(
+        ats.map((t) => `${t.asset_path}->${t.runnable_path}`).sort(),
+      ).toEqual(["main/dim_current->f/mypipe/consume", "main/stg->f/mypipe/dim"]);
+      // the schema-level `main` read (ambiguous access) must NOT derive a trigger
+      expect(ats.some((t) => t.asset_path === "main")).toBe(false);
+      // the scd2 producer still carries the `_current` companion write the
+      // derived consumer edge resolves against (deployed-graph parity)
+      expect(graph.edges).toContainEqual({
+        runnable_kind: "script",
+        runnable_path: "f/mypipe/dim",
+        asset_kind: "ducklake",
+        asset_path: "main/dim_current",
+        access_type: "w",
+      });
+    },
+  );
+});
+
+test("`// mute <asset>` suppresses one derived trigger; `// mute all` opts the script out", async () => {
+  await withFolder(
+    {
+      // reads two tables, mutes one → only the unmuted read derives
+      "partial.duckdb.sql":
+        `-- pipeline\n-- mute ducklake://main/lookup\nATTACH 'ducklake' AS dl;\nUSE dl;\nSELECT * FROM lookup JOIN facts USING (id);\n`,
+      // mute all: body read derives nothing, the explicit `// on` still stands
+      "optout.duckdb.sql":
+        `-- pipeline\n-- mute all\n-- on ducklake://main/manual\nATTACH 'ducklake' AS dl;\nUSE dl;\nSELECT * FROM facts;\n`,
+    },
+    async (root, folder) => {
+      const { graph } = await buildLocalPipelineGraph({ root, folder, defaultTs: "bun" });
+      const ats = graph.triggers.filter((t) => t.trigger_kind === "asset") as Extract<
+        (typeof graph.triggers)[number],
+        { trigger_kind: "asset" }
+      >[];
+      expect(
+        ats.map((t) => `${t.asset_path}->${t.runnable_path}`).sort(),
+      ).toEqual(["main/facts->f/mypipe/partial", "main/manual->f/mypipe/optout"]);
+    },
+  );
+});
+
+test("derived triggers dedup against explicit `// on` and never self-trigger a materialize producer", async () => {
+  await withFolder(
+    {
+      // explicit `// on` for an asset the body also reads → exactly one trigger
+      "explicit.duckdb.sql":
+        `-- pipeline\n-- on ducklake://main/src debounce=60s\nATTACH 'ducklake' AS dl;\nUSE dl;\nSELECT * FROM src;\n`,
+      // an incremental model reading its own materialize target must not
+      // cascade on itself (the deploy path upgrades that read to rw)
+      "incremental.duckdb.sql":
+        `-- pipeline\n-- materialize ducklake://main/inc key=id\nATTACH 'ducklake' AS dl;\nUSE dl;\nSELECT * FROM inc;\n`,
+    },
+    async (root, folder) => {
+      const { graph } = await buildLocalPipelineGraph({ root, folder, defaultTs: "bun" });
+      const ats = graph.triggers.filter((t) => t.trigger_kind === "asset") as Extract<
+        (typeof graph.triggers)[number],
+        { trigger_kind: "asset" }
+      >[];
+      expect(
+        ats.map((t) => `${t.asset_path}->${t.runnable_path}`),
+      ).toEqual(["main/src->f/mypipe/explicit"]);
+    },
+  );
+});
+
+test("parseMuteAnnotations mirrors the canonical annotation grammar", () => {
+  // Any comment prefix regardless of language, header-only scan, complete-word
+  // keyword, verbatim s3 paths — in lockstep with the Rust
+  // `parse_pipeline_annotations` / frontend parsePipelineAnnotations.ts.
+  const all3 = parseMuteAnnotations(
+    `// mute ducklake://main/a\n-- mute datatable://main/b\n# mute s3:///lead/slash\nSELECT 1;\n// mute ducklake://main/body\n`,
+  );
+  expect(all3.muteAll).toBe(false);
+  // all three prefixes accepted; the s3 triple-slash default-storage path keeps
+  // its leading slash; the line PAST the first non-comment line is ignored
+  // (header-only)
+  expect([...all3.muted].sort()).toEqual([
+    "datatable:main/b",
+    "ducklake:main/a",
+    "s3object:/lead/slash",
+  ]);
+
+  // `mute` must be a complete word, and prose args are not asset URIs
+  const prose = parseMuteAnnotations(
+    `// muted for now\n// mutex ducklake://main/x\n// mute for now\n`,
+  );
+  expect(prose.muteAll).toBe(false);
+  expect(prose.muted.size).toBe(0);
+
+  // `mute all` sets the opt-out; blank header lines are skipped, not a stop
+  const optout = parseMuteAnnotations(`-- pipeline\n\n-- mute all\nSELECT 1;\n`);
+  expect(optout.muteAll).toBe(true);
+});
+
 test("a bare `.sql` (ambiguous dialect) is skipped, not a build-aborting crash", async () => {
   // `inferContentTypeFromFilePath` throws on a dialect-less `.sql`; one such file
   // must not abort the whole graph build (it also wedged `pipeline dev` at start).
@@ -361,11 +480,11 @@ test("go/bash fallback: leading-header `// on` only, options stripped, no body p
   );
 });
 
-test("go/bash fallback: `// on s3:///key` canonicalizes to the slashless key", async () => {
-  // Mirror of the Rust/wasm `parse_asset_syntax` S3 strip: a fallback consumer's
-  // triple-slash default-storage trigger must resolve to the bare key `exports/x`
-  // — the same identity a wasm-inferred SDK/DuckDB producer uses — or the local
-  // graph shows a disconnected `/exports/x` node. Explicit storage is untouched.
+test("go/bash fallback: `// on s3:///key` keeps its default-storage leading slash", async () => {
+  // Mirror of the Rust/wasm `parse_asset_syntax`: the suffix is kept verbatim.
+  // A triple-slash default-storage trigger resolves to `/exports/x` — the same
+  // identity a wasm-inferred SDK write of `{ s3: "exports/x" }` uses — while the
+  // bare `s3://exports/x` names storage `exports` (a different object/node).
   await withFolder(
     {
       "triple.go": `// pipeline\n// on s3:///exports/x\npackage inner\nfunc main() {}\n`,
@@ -378,10 +497,8 @@ test("go/bash fallback: `// on s3:///key` canonicalizes to the slashless key", a
         graph.triggers.find(
           (t) => t.trigger_kind === "asset" && t.runnable_path === p
         ) as Extract<(typeof graph.triggers)[number], { trigger_kind: "asset" }> | undefined;
-      // triple-slash and bare both canonicalize to `exports/x` → same node
-      expect(pathFor("f/mypipe/triple")?.asset_path).toBe("exports/x");
+      expect(pathFor("f/mypipe/triple")?.asset_path).toBe("/exports/x");
       expect(pathFor("f/mypipe/bare")?.asset_path).toBe("exports/x");
-      // explicit storage keeps its `storage/key` path (no leading slash to strip)
       expect(pathFor("f/mypipe/storage")?.asset_path).toBe("mybucket/exports/x");
     },
   );
@@ -798,4 +915,97 @@ test("pipeline docs renders a `Macro libraries` section (call + `// use`)", asyn
       expect(md).not.toContain("### `f/mypipe/macros_finance`\n\n- **");
     },
   );
+});
+
+test("a dbt script is not a pipeline node — a dbt-only folder has no graph", async () => {
+  await withFolder(
+    {
+      "warehouse.dbt.yaml": `engine: dbt-core-1x\nprofile:\n  resource: $res:u/admin/wh\n`,
+    },
+    async (root, folder) => {
+      const { graph, scripts } = await buildLocalPipelineGraph({
+        root,
+        folder,
+        defaultTs: "bun",
+      });
+      // A dbt project is authored and run as itself, never as a pipeline member;
+      // the deploy leaves its `auto_kind` unset, so the local graph must agree.
+      expect(graph.runnables).toEqual([]);
+      expect(scripts).toEqual([]);
+    },
+  );
+});
+
+test("a folder mixing dbt and a pipeline keeps only the pipeline member", async () => {
+  await withFolder(
+    {
+      "warehouse.dbt.yaml": `engine: dbt-core-1x\nprofile:\n  resource: $res:u/admin/wh\n`,
+      "report.bun.ts": `// pipeline\nexport async function main() {}\n`,
+    },
+    async (root, folder) => {
+      const { graph } = await buildLocalPipelineGraph({
+        root,
+        folder,
+        defaultTs: "bun",
+      });
+      expect(graph.runnables.map((r) => r.path)).toEqual(["f/mypipe/report"]);
+    },
+  );
+});
+
+test("hideDbtRunnables drops the dbt node from a deployed graph, keeping its relations", () => {
+  // `/assets/graph` is asset-usage driven, so it returns the dbt script as a
+  // producer. The CLI's deployed views must not render it as a pipeline script.
+  const deployed = {
+    runnables: [
+      { path: "f/x/dbtproj", usage_kind: "script" as const, dbt: { model_count: 2 } },
+      { path: "f/x/report", usage_kind: "script" as const, in_pipeline: true },
+    ],
+    assets: [
+      { kind: "table", path: "u/a/wh/s/stg_orders" },
+      { kind: "table", path: "u/a/wh/s/fct_orders" },
+    ],
+    edges: [
+      { runnable_kind: "script", runnable_path: "f/x/dbtproj", asset_kind: "table", asset_path: "u/a/wh/s/stg_orders", access_type: "w" as const },
+      { runnable_kind: "script", runnable_path: "f/x/dbtproj", asset_kind: "table", asset_path: "u/a/wh/s/fct_orders", access_type: "w" as const },
+      { runnable_kind: "script", runnable_path: "f/x/report", asset_kind: "table", asset_path: "u/a/wh/s/fct_orders", access_type: "r" as const },
+    ],
+    triggers: [
+      { trigger_kind: "asset" as const, asset_kind: "table", asset_path: "u/a/wh/s/fct_orders", runnable_kind: "script", runnable_path: "f/x/report" },
+    ],
+  };
+  const g = hideDbtRunnables(deployed);
+  expect(g.runnables.map((r) => r.path)).toEqual(["f/x/report"]);
+  expect(g.edges.map((e) => e.runnable_path)).toEqual(["f/x/report"]);
+  // The relations stay: they are what the downstream pipeline script reads.
+  expect(g.assets).toHaveLength(2);
+  expect(g.triggers).toHaveLength(1);
+});
+
+test("hideDbtRunnables keeps a flow sharing a path with the dbt script", () => {
+  // Runnable identity in the graph is `(usage_kind, path)`; a script and a flow
+  // may share a path, so only the dbt script may be removed.
+  const g = hideDbtRunnables({
+    runnables: [
+      { path: "f/x/proj", usage_kind: "script", dbt: { model_count: 1 } },
+      { path: "f/x/proj", usage_kind: "flow" },
+    ],
+    edges: [
+      { runnable_kind: "flow", runnable_path: "f/x/proj" },
+      { runnable_kind: "script", runnable_path: "f/x/proj" },
+    ],
+    triggers: [{ runnable_kind: "flow", runnable_path: "f/x/proj" }],
+  });
+  expect(g.runnables.map((r) => r.usage_kind)).toEqual(["flow"]);
+  expect(g.edges.map((e) => e.runnable_kind)).toEqual(["flow"]);
+  expect(g.triggers).toHaveLength(1);
+});
+
+test("hideDbtRunnables is a no-op when the folder has no dbt project", () => {
+  const g = {
+    runnables: [{ path: "f/x/a", usage_kind: "script" }],
+    edges: [],
+    triggers: [],
+  };
+  expect(hideDbtRunnables(g)).toBe(g);
 });

@@ -6,8 +6,11 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
+use dashmap::DashMap;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 
 use windmill_api_auth::{
     build_scope_path_predicate, check_scopes, maybe_refresh_folders, require_owner_of_path,
@@ -18,7 +21,10 @@ use windmill_common::workspaces::{check_deploy_rules, RuleCheckResult};
 
 use crate::secret_backend_ext::rename_vault_secret;
 use crate::var_resource_cache::{auth_identity, cache_resource, get_cached_resource};
-use windmill_common::utils::{escape_ilike_pattern, BulkDeleteRequest};
+use windmill_common::utils::{
+    check_proper_path, check_proper_type_name, escape_ilike_pattern, sanitize_db_error,
+    BulkDeleteRequest,
+};
 use windmill_common::webhook::{WebhookMessage, WebhookShared};
 
 use axum::{
@@ -71,6 +77,15 @@ pub fn workspaced_service() -> Router {
         )
         .route("/update/{*path}", post(update_resource))
         .route("/update_value/{*path}", post(update_resource_value))
+        .route(
+            "/history/p/{*path}",
+            get(get_resource_history).delete(clear_resource_history),
+        )
+        .route("/history/v/{version}", get(get_resource_version))
+        .route(
+            "/history/restore/v/{version}",
+            post(restore_resource_version),
+        )
         .route("/delete/{*path}", delete(delete_resource))
         .route("/delete_bulk", delete(delete_resources_bulk))
         .route("/create", post(create_resource))
@@ -184,6 +199,7 @@ struct EditResource {
     path: Option<String>,
     description: Option<String>,
     value: Option<Box<RawValue>>,
+    resource_type: Option<String>,
     labels: Option<Vec<String>>,
     ws_specific: Option<bool>,
 }
@@ -242,11 +258,7 @@ async fn list_search_resources(
     Extension(user_db): Extension<UserDB>,
 ) -> JsonResult<Vec<SearchResource>> {
     let mut tx = user_db.begin(&authed).await?;
-    #[cfg(feature = "enterprise")]
     let n = 1000;
-
-    #[cfg(not(feature = "enterprise"))]
-    let n = 3;
 
     let allowed = build_scope_path_predicate(&authed, "resources", "read");
     let rows = sqlx::query_as!(
@@ -1012,6 +1024,79 @@ async fn check_path_conflict<'c>(
     return Ok(());
 }
 
+/// Resource types the platform writes on its own behalf rather than users editing them:
+/// `state` backs `setState` and `cache` backs cached job results, so both are rewritten on
+/// every job run. Workspace export skips them for the same reason the `record_resource_version`
+/// trigger does; that trigger repeats this list in SQL, so the two have to move together.
+pub const INTERNAL_RESOURCE_TYPES: [&str; 2] = ["state", "cache"];
+
+/// Versions retained per resource path. The monitor sweep enforces it eventually; the history
+/// endpoint caps its own read at the same number so a burst of writes between two sweeps cannot
+/// make the drawer fetch an unbounded list.
+pub const MAX_RESOURCE_VERSIONS: i64 = 100;
+
+/// Above any plausible hand-editing cadence, and the rate at which the retained history stops
+/// being useful: at this many writes a minute, MAX_RESOURCE_VERSIONS covers only five minutes.
+/// Counting is per process, so N servers raise the effective threshold to N times this; erring
+/// low is the safe direction for something that only ever logs.
+const RESOURCE_WRITE_ADVISORY_PER_MIN: u32 = 20;
+
+struct ResourceWriteRate {
+    count: u32,
+    minute_bucket: i64,
+}
+
+/// Writes seen per (workspace, path) per minute. Purely advisory, and deliberately so: nothing
+/// is throttled, the count is per process and resets on restart, so it undercounts across
+/// servers. That is affordable for a log line and is what keeps this off the write path proper.
+static RESOURCE_WRITE_RATES: LazyLock<DashMap<(String, String), ResourceWriteRate>> =
+    LazyLock::new(DashMap::new);
+static RESOURCE_WRITES_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Notice a caller rewriting one resource in a loop and point them at a store meant for it.
+/// Counts writes rather than versions: an unchanged value records nothing, but it still costs a
+/// row rewrite, an audit entry and a webhook, and is still a caller who wants a different store.
+fn note_resource_write(w_id: &str, path: &str, resource_type: &str) {
+    // `state` and `cache` are rewritten once per job by design. Counting them would fire the
+    // advisory hardest on exactly the traffic it is not about, which is how a warning becomes
+    // noise people filter out.
+    if INTERNAL_RESOURCE_TYPES.contains(&resource_type) {
+        return;
+    }
+    let minute_bucket = chrono::Utc::now().timestamp() / 60;
+    // The entry guard holds a lock on its DashMap shard, and `retain` below takes every shard.
+    // Keeping the guard alive across that call deadlocks the request handler, so this block is
+    // load-bearing: it must end before the eviction, not be flattened into the function body.
+    let reached_cap = {
+        let mut rate = RESOURCE_WRITE_RATES
+            .entry((w_id.to_string(), path.to_string()))
+            .or_insert(ResourceWriteRate { count: 0, minute_bucket });
+        if rate.minute_bucket != minute_bucket {
+            rate.minute_bucket = minute_bucket;
+            rate.count = 0;
+        }
+        rate.count += 1;
+        rate.count == RESOURCE_WRITE_ADVISORY_PER_MIN
+    };
+    // Bounded without a background task: periodically drop what neither the current nor the
+    // previous minute can still need.
+    if RESOURCE_WRITES_SEEN.fetch_add(1, Ordering::Relaxed) % 256 == 0 {
+        RESOURCE_WRITE_RATES.retain(|_, rate| rate.minute_bucket >= minute_bucket - 1);
+    }
+    // Once per minute per path: `==` rather than `>=` so a sustained loop logs at the crossing
+    // and then stays quiet until the bucket rolls over.
+    if reached_cap {
+        tracing::warn!(
+            workspace_id = %w_id,
+            path = %path,
+            "resource written {} times in a minute; each write rewrites the whole value, and a \
+             changed one also records a version. High-frequency writes belong in a state resource, \
+             object storage, or a datatable.",
+            RESOURCE_WRITE_ADVISORY_PER_MIN
+        );
+    }
+}
+
 #[derive(Deserialize)]
 struct CreateResourceQuery {
     update_if_exists: Option<bool>,
@@ -1026,6 +1111,8 @@ async fn create_resource(
     Json(resource): Json<CreateResource>,
 ) -> Result<(StatusCode, String)> {
     check_scopes(&authed, || format!("resources:write:{}", resource.path))?;
+    check_proper_path(&resource.path)?;
+    check_proper_type_name(&resource.resource_type)?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -1103,7 +1190,8 @@ async fn create_resource(
             resource.labels.as_deref() as Option<&[String]>
         )
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(sanitize_db_error)?;
     } else {
         // Create-only (the default): DO NOTHING + a row-count guard, so a path that appears between
         // check_path_conflict above and this insert is rejected rather than overwritten. A plain
@@ -1122,7 +1210,8 @@ async fn create_resource(
             resource.labels.as_deref() as Option<&[String]>
         )
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(sanitize_db_error)?;
         if inserted.rows_affected() == 0 {
             return Err(Error::BadRequest(format!(
                 "Resource {} already exists",
@@ -1238,6 +1327,9 @@ async fn delete_resource(
     if let Some(Some(ref value)) = resource_value {
         collect_var_refs(value, &mut linked_var_paths);
     }
+
+    // A scoped token must not delete linked variables it lacks variables:write for.
+    check_linked_var_delete_scopes(&authed, &linked_var_paths)?;
 
     // Capture linked variables for trashbin before deleting them
     let trash_linked_vars: Vec<serde_json::Value> = if linked_var_paths.is_empty() {
@@ -1412,6 +1504,23 @@ fn collect_var_refs(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+/// Deleting a resource cascades into the `$var:` variables its value references. A
+/// scoped token must not use that cascade to delete variables it could not delete
+/// directly via `delete_variable` (which gates on `variables:write:<path>`), so require
+/// `variables:write` for EVERY linked variable and fail the whole delete otherwise.
+///
+/// No co-located-path exemption: a resource and a variable may share a path, and a
+/// resource-write token can create a resource over an existing standalone variable and
+/// self-reference it, so "same path as the deleted resource" is attacker-forgeable and
+/// cannot stand in for variable scope. No-op for unscoped tokens (`check_scopes` passes),
+/// so a full token's cascade cleanup is unchanged.
+fn check_linked_var_delete_scopes(authed: &ApiAuthed, linked_var_paths: &[String]) -> Result<()> {
+    for var_path in linked_var_paths {
+        check_scopes(authed, || format!("variables:write:{}", var_path))?;
+    }
+    Ok(())
+}
+
 /// Marks every variable referenced by the resource at `resource_path` as workspace-specific.
 ///
 /// AUTH CONTRACT: this mutates `ws_specific` and does NOT check authorization itself. The caller
@@ -1566,6 +1675,9 @@ async fn delete_resources_bulk(
     linked_var_paths.sort();
     linked_var_paths.dedup();
 
+    // A scoped token must not delete linked variables it lacks variables:write for.
+    check_linked_var_delete_scopes(&authed, &linked_var_paths)?;
+
     sqlx::query!(
         "DELETE FROM ws_specific WHERE workspace_id = $1 AND item_kind = 'resource' AND path = ANY($2)",
         w_id,
@@ -1671,6 +1783,10 @@ async fn update_resource(
     // source path.
     if let Some(npath) = ns.path.as_deref() {
         check_scopes(&authed, || format!("resources:write:{}", npath))?;
+        check_proper_path(npath)?;
+    }
+    if let Some(nrt) = ns.resource_type.as_deref() {
+        check_proper_type_name(nrt)?;
     }
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -1693,6 +1809,9 @@ async fn update_resource(
     }
     if let Some(nvalue) = &ns.value {
         sqlb.set_str("value", nvalue.to_string());
+    }
+    if let Some(nrt) = &ns.resource_type {
+        sqlb.set_str("resource_type", nrt);
     }
     if let Some(ndesc) = ns.description {
         sqlb.set_str("description", ndesc);
@@ -1787,7 +1906,10 @@ async fn update_resource(
     }
 
     let sql = sqlb.sql().map_err(|e| Error::internal_err(e.to_string()))?;
-    let npath_o: Option<String> = sqlx::query_scalar(&sql).fetch_optional(&mut *tx).await?;
+    let npath_o: Option<String> = sqlx::query_scalar(&sql)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(sanitize_db_error)?;
 
     let npath = not_found_if_none(npath_o, "Resource", path)?;
 
@@ -1938,44 +2060,79 @@ async fn update_resource_value(
 ) -> Result<String> {
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:write:{}", path))?;
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+    set_resource_value(
+        &authed,
+        &db,
+        &user_db,
+        &webhook,
         &w_id,
-        AuditAuthorable::username(&authed),
+        path,
+        nv.value,
+        "resources.update",
+    )
+    .await?;
+    Ok(format!("value of resource {} updated", path))
+}
+
+/// Write a resource's value and run everything that has to follow it: a version row, the audit
+/// entry, deployment metadata, the webhook, and dependent CI tests. Shared with version restore
+/// so a restored value is indistinguishable downstream from any other edit.
+async fn set_resource_value(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    webhook: &WebhookShared,
+    w_id: &str,
+    path: &str,
+    value: Option<serde_json::Value>,
+    audit_action: &str,
+) -> Result<()> {
+    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+        w_id,
+        AuditAuthorable::username(authed),
         &authed.groups,
         authed.is_admin,
-        &db,
+        db,
     )
     .await?
     {
         return Err(Error::PermissionDenied(msg));
     }
-    let mut tx = user_db.begin(&authed).await?;
+    let mut tx = user_db.clone().begin(authed).await?;
 
-    sqlx::query!(
-        "UPDATE resource SET value = $1, edited_at = now() WHERE path = $2 AND workspace_id = $3",
-        nv.value,
+    // `RETURNING resource_type` rather than a second lookup: the advisory below has to know the
+    // type to leave `state` and `cache` alone, and this statement already runs.
+    let updated = sqlx::query_scalar!(
+        "UPDATE resource SET value = $1, edited_at = now() WHERE path = $2 AND workspace_id = $3
+         RETURNING resource_type",
+        value,
         path,
         w_id
     )
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(resource_type) = updated else {
+        return Err(Error::NotFound(format!("Resource {} not found", path)));
+    };
     audit_log(
         &mut *tx,
-        &authed,
-        "resources.update",
+        authed,
+        audit_action,
         ActionKind::Update,
-        &w_id,
+        w_id,
         Some(path),
         None,
     )
     .await?;
     tx.commit().await?;
 
+    note_resource_write(w_id, path, &resource_type);
+
     handle_deployment_metadata(
         &authed.email,
         &authed.username,
-        &db,
-        &w_id,
+        db,
+        w_id,
         DeployedObject::Resource { path: path.to_string(), parent_path: Some(path.to_string()) },
         None,
         true,
@@ -1984,9 +2141,9 @@ async fn update_resource_value(
     .await?;
 
     webhook.send_message(
-        w_id.clone(),
+        w_id.to_string(),
         WebhookMessage::UpdateResource {
-            workspace: w_id.clone(),
+            workspace: w_id.to_string(),
             old_path: path.to_owned(),
             new_path: path.to_owned(),
         },
@@ -1995,12 +2152,13 @@ async fn update_resource_value(
     // Trigger CI tests for items that reference this resource
     {
         let db2 = db.clone();
+        let w_id2 = w_id.to_string();
         let path2 = path.to_string();
         let email2 = authed.email.clone();
         let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id, &path2, "resource", &email2, &username2,
+                &db2, &w_id2, &path2, "resource", &email2, &username2,
             )
             .await
             {
@@ -2009,7 +2167,299 @@ async fn update_resource_value(
         });
     }
 
-    Ok(format!("value of resource {} updated", path))
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ResourceVersion {
+    id: i64,
+    created_at: chrono::DateTime<chrono::Utc>,
+    created_by: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ResourceVersionWithValue {
+    id: i64,
+    created_at: chrono::DateTime<chrono::Utc>,
+    created_by: Option<String>,
+    value: Option<serde_json::Value>,
+    /// `$var:`/`$res:` paths in this version that no longer resolve. Restoring is still allowed —
+    /// the reference may be about to be recreated, and refusing would make a version unrestorable
+    /// for a reason outside the resource — but the caller should say so before confirming.
+    missing_references: Vec<String>,
+}
+
+/// Deliberately does not carry the resource's live value. Every write mints a version, so the
+/// newest one already holds it, and `resource_version` rows are immutable — reading the live
+/// value from `resource` instead would mean comparing a mutable row against this list, which at
+/// READ COMMITTED can disagree with it. The drawer reads only versions, and by id, so there is
+/// nothing for a concurrent write to make incoherent.
+#[derive(Serialize)]
+pub struct ResourceHistory {
+    versions: Vec<ResourceVersion>,
+    /// Whether this resource's history can ever fill, so the drawer can say an empty one is
+    /// permanent rather than promising versions from the next edit. Decided here rather than by
+    /// shipping the type out, so INTERNAL_RESOURCE_TYPES is not restated in TypeScript too.
+    /// Compared against nothing, so unlike the value it carries no coherence risk.
+    versioned: bool,
+}
+
+async fn get_resource_history(
+    authed: ApiAuthed,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, path)): Path<(String, StripPath)>,
+) -> JsonResult<ResourceHistory> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("resources:read:{}", path))?;
+    let mut tx = user_db.begin(&authed).await?;
+
+    let versions = sqlx::query_as!(
+        ResourceVersion,
+        "SELECT id, created_at, created_by FROM resource_version
+         WHERE workspace_id = $1 AND path = $2 ORDER BY id DESC LIMIT $3",
+        w_id,
+        path,
+        MAX_RESOURCE_VERSIONS
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let resource_type = sqlx::query_scalar!(
+        "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2",
+        w_id,
+        path
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Json(ResourceHistory {
+        versions,
+        versioned: resource_type
+            .map(|t| !INTERNAL_RESOURCE_TYPES.contains(&t.as_str()))
+            .unwrap_or(true),
+    }))
+}
+
+/// Collect the references in `value` that no longer point at anything. Covers the three
+/// path-addressed forms — `$var:` and `$jsonvar:` resolve against `variable`, `$res:` against
+/// `resource`. `$encrypted:` carries its payload inline so there is nothing to look up, and
+/// neither resolution nor this check follows references transitively.
+///
+/// Runs on the caller's RLS-scoped transaction, so a referenced item the caller cannot read is
+/// reported as missing. That errs towards warning rather than staying silent, and the reference
+/// is unusable to them either way.
+async fn missing_references(
+    tx: &mut sqlx::PgConnection,
+    w_id: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<String>> {
+    const VAR_PREFIXES: [&str; 2] = ["$var:", "$jsonvar:"];
+    const RES_PREFIX: &str = "$res:";
+
+    let mut refs: Vec<String> = vec![];
+    fn collect(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            // Stated once: adding a form to the consts above must not need a second edit here,
+            // or the new form would be collected but never checked (or the reverse).
+            serde_json::Value::String(s)
+                if VAR_PREFIXES.iter().any(|p| s.starts_with(p)) || s.starts_with(RES_PREFIX) =>
+            {
+                out.push(s.clone())
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| collect(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| collect(x, out)),
+            _ => {}
+        }
+    }
+    if let Some(v) = value {
+        collect(v, &mut refs);
+    }
+    refs.sort();
+    refs.dedup();
+
+    let mut var_paths: Vec<String> = vec![];
+    let mut res_paths: Vec<String> = vec![];
+    for r in &refs {
+        match VAR_PREFIXES.iter().find_map(|p| r.strip_prefix(p)) {
+            Some(p) => var_paths.push(p.to_string()),
+            None => {
+                if let Some(p) = r.strip_prefix(RES_PREFIX) {
+                    res_paths.push(p.to_string())
+                }
+            }
+        }
+    }
+
+    // Sets, not Vecs: a value carries as many references as its author put in it, and a linear
+    // scan per reference would make the cost of one version fetch quadratic in caller-controlled
+    // input.
+    let existing_vars: std::collections::HashSet<String> = sqlx::query_scalar!(
+        "SELECT path FROM variable WHERE workspace_id = $1 AND path = ANY($2)",
+        w_id,
+        &var_paths[..]
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let existing_res: std::collections::HashSet<String> = sqlx::query_scalar!(
+        "SELECT path FROM resource WHERE workspace_id = $1 AND path = ANY($2)",
+        w_id,
+        &res_paths[..]
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+
+    Ok(refs
+        .into_iter()
+        .filter(
+            |r| match VAR_PREFIXES.iter().find_map(|p| r.strip_prefix(p)) {
+                Some(p) => !existing_vars.contains(p),
+                None => match r.strip_prefix(RES_PREFIX) {
+                    Some(p) => !existing_res.contains(p),
+                    None => false,
+                },
+            },
+        )
+        .collect())
+}
+
+async fn get_resource_version(
+    authed: ApiAuthed,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, version)): Path<(String, i64)>,
+) -> JsonResult<ResourceVersionWithValue> {
+    let mut tx = user_db.begin(&authed).await?;
+
+    let row = sqlx::query!(
+        "SELECT id, path, created_at, created_by, value FROM resource_version
+         WHERE workspace_id = $1 AND id = $2",
+        w_id,
+        version
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = not_found_if_none(row, "ResourceVersion", version.to_string())?;
+    check_scopes(&authed, || format!("resources:read:{}", row.path))?;
+
+    let missing = missing_references(&mut tx, &w_id, row.value.as_ref()).await?;
+    tx.commit().await?;
+
+    Ok(Json(ResourceVersionWithValue {
+        id: row.id,
+        created_at: row.created_at,
+        created_by: row.created_by,
+        value: row.value,
+        missing_references: missing,
+    }))
+}
+
+/// Drop every version of a resource except the one matching its current value.
+///
+/// The remediation for a credential that was stored inline in a resource value (which `wmill`
+/// pushes and `setResource` writes can do, unlike the UI form) and has since been rotated:
+/// without this, rotating leaves the old secret readable in the history by anyone who can read
+/// the resource. All-but-current rather than per-version because such a secret sits in every
+/// version from its introduction to the rotation, so deleting them one at a time would silently
+/// leave copies behind.
+async fn clear_resource_history(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, path)): Path<(String, StripPath)>,
+) -> Result<String> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("resources:write:{}", path))?;
+    require_owner_of_path(&authed, path)?;
+
+    // Confirm the caller can see the resource under their own RLS before deleting anything with
+    // the unrestricted pool — resource_version grants users SELECT only, so the delete cannot run
+    // through user_db.
+    let mut tx = user_db.begin(&authed).await?;
+    let exists = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2)",
+        w_id,
+        path
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if !exists.unwrap_or(false) {
+        return Err(Error::NotFound(format!("Resource {} not found", path)));
+    }
+
+    let mut tx = db.begin().await?;
+    let deleted = sqlx::query!(
+        "DELETE FROM resource_version rv
+         WHERE rv.workspace_id = $1 AND rv.path = $2
+           AND rv.id != (
+               SELECT max(id) FROM resource_version l
+               WHERE l.workspace_id = rv.workspace_id AND l.path = rv.path
+           )",
+        w_id,
+        path
+    )
+    .execute(&mut *tx)
+    .await?;
+    audit_log(
+        &mut *tx,
+        &authed,
+        "resources.clear_history",
+        ActionKind::Delete,
+        &w_id,
+        Some(path),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(format!(
+        "cleared {} past versions of resource {}",
+        deleted.rows_affected(),
+        path
+    ))
+}
+
+async fn restore_resource_version(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Extension(webhook): Extension<WebhookShared>,
+    Path((w_id, version)): Path<(String, i64)>,
+) -> Result<String> {
+    let mut tx = user_db.clone().begin(&authed).await?;
+    let row = sqlx::query!(
+        "SELECT path, value FROM resource_version WHERE workspace_id = $1 AND id = $2",
+        w_id,
+        version
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = not_found_if_none(row, "ResourceVersion", version.to_string())?;
+    tx.commit().await?;
+
+    check_scopes(&authed, || format!("resources:write:{}", row.path))?;
+
+    // Writes the old value forward as a new version rather than rewinding, so the history stays
+    // append-only, the restore is itself attributable, and the restore can be undone in turn.
+    set_resource_value(
+        &authed,
+        &db,
+        &user_db,
+        &webhook,
+        &w_id,
+        &row.path,
+        row.value,
+        "resources.restore_version",
+    )
+    .await?;
+
+    Ok(format!(
+        "resource {} restored to version {}",
+        row.path, version
+    ))
 }
 
 #[derive(Serialize)]
@@ -2137,6 +2587,8 @@ async fn create_resource_type(
     {
         return Err(Error::PermissionDenied(msg));
     }
+
+    check_proper_type_name(&resource_type.name)?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -2363,6 +2815,7 @@ async fn update_resource_type(
     feature = "http_trigger",
     feature = "postgres_trigger",
     feature = "mqtt_trigger",
+    feature = "amqp_trigger",
     all(
         feature = "enterprise",
         any(
@@ -2425,14 +2878,22 @@ fn is_private_or_reserved_ip(ip: &IpAddr) -> bool {
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
+                // RFC 1122 "this network": the whole /8, not just the
+                // unspecified address `is_unspecified()` matches — stacks that
+                // map 0.x.y.z onto the local host make `0.0.0.1` a bypass.
+                || v4.octets()[0] == 0 // 0.0.0.0/8
                 || v4.is_broadcast()
                 // 100.64.0.0/10 (Carrier-grade NAT / CGNAT)
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
+                // fc00::/7 (unique local address) — std has no stable is_unique_local()
+                || (seg[0] & 0xfe00) == 0xfc00
+                // fe80::/10 (link-local) — std has no stable is_unicast_link_local()
+                || (seg[0] & 0xffc0) == 0xfe80
                 // IPv4-mapped IPv6 (::ffff:x.x.x.x) — check the inner v4
                 || v6.to_ipv4_mapped().map_or(false, |v4| {
                     is_private_or_reserved_ip(&IpAddr::V4(v4))
@@ -2447,10 +2908,16 @@ fn is_private_or_reserved_ip(ip: &IpAddr) -> bool {
 /// SCP-style (`user@host:path`).
 fn extract_host_from_git_url(url: &str) -> Option<String> {
     if let Some(after_scheme) = url.split("://").nth(1) {
-        // Standard URL with scheme
-        let host_part = match after_scheme.find('@') {
-            Some(pos) => &after_scheme[pos + 1..],
-            None => after_scheme,
+        // The authority ends at the first '/', '?', or '#'; the credentials '@'
+        // must be searched only within it, else a '@' in the path/query/fragment
+        // mis-scopes the host (SSRF bypass, GHSA-p5cj-8cfh-mjv6).
+        let authority_end = after_scheme
+            .find(|c| c == '/' || c == '?' || c == '#')
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        let host_part = match authority.rfind('@') {
+            Some(pos) => &authority[pos + 1..],
+            None => authority,
         };
         // Handle IPv6 in brackets: [::1]
         if host_part.starts_with('[') {
@@ -2462,18 +2929,22 @@ fn extract_host_from_git_url(url: &str) -> Option<String> {
                 Some(host.to_lowercase())
             };
         }
-        let host_port = host_part.split('/').next()?;
-        let host = host_port.rsplit_once(':').map_or(host_port, |(h, _)| h);
+        let host = host_part.rsplit_once(':').map_or(host_part, |(h, _)| h);
         if host.is_empty() {
             return None;
         }
         return Some(host.to_lowercase());
     }
 
-    // SCP-style: user@host:path
-    if let Some(at_pos) = url.find('@') {
-        let after_at = &url[at_pos + 1..];
-        let host = after_at.split(':').next()?;
+    // SCP-style: user@host:path. The host is bounded by the first ':' (which
+    // begins the path); credentials are taken from the last '@' within that
+    // authority, mirroring the scheme path so a planted '@' cannot mis-scope it.
+    if url.contains('@') {
+        let authority = url.split(':').next().unwrap_or(url);
+        let host = match authority.rfind('@') {
+            Some(pos) => &authority[pos + 1..],
+            None => authority,
+        };
         if host.is_empty() {
             return None;
         }
@@ -2499,6 +2970,15 @@ async fn validate_git_url(url: &str) -> Result<()> {
             "Git URL contains invalid characters".to_string(),
         ));
     }
+    // Reject query/fragment components. git remote URLs never need them, and
+    // allowing them lets the URL's true authority (what git actually dials)
+    // diverge from the host we validate, e.g.
+    // `http://127.0.0.1/repo.git#@github.com/...` (SSRF, GHSA-p5cj-8cfh-mjv6).
+    if url.contains('?') || url.contains('#') {
+        return Err(Error::BadRequest(
+            "Git URL cannot contain '?' or '#' characters".to_string(),
+        ));
+    }
 
     let lower = url.to_lowercase();
 
@@ -2520,6 +3000,13 @@ async fn validate_git_url(url: &str) -> Result<()> {
 
     let host = extract_host_from_git_url(url)
         .ok_or_else(|| Error::BadRequest("Could not parse hostname from git URL".to_string()))?;
+
+    // CI/dev escape hatch: integration tests run their git remote (a Gitea
+    // container) on localhost, which the network-target checks below reject.
+    // Scheme and option-injection validation above still applies.
+    if std::env::var("ALLOW_LOCAL_GIT_REMOTES").is_ok_and(|v| v == "true" || v == "1") {
+        return Ok(());
+    }
 
     if host == "localhost" || host.ends_with(".local") || host == "[::1]" {
         return Err(Error::BadRequest(
@@ -2734,6 +3221,26 @@ async fn get_git_ssh_cmd(
     Ok((Some(git_ssh_cmd), file_paths))
 }
 
+/// Run a git remote probe with a hard per-command deadline. The auto-pull poller
+/// walks every repository sequentially in one monitor pass, so a single
+/// unresponsive remote must not stall the whole pass (or leave a hung child
+/// process behind — `kill_on_drop` reaps it when the timeout fires).
+const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn run_git_probe(mut git_cmd: Command, what: &str) -> Result<std::process::Output> {
+    git_cmd.kill_on_drop(true);
+    match tokio::time::timeout(GIT_PROBE_TIMEOUT, git_cmd.output()).await {
+        Ok(output) => {
+            output.map_err(|e| Error::internal_err(format!("Failed to execute git command: {}", e)))
+        }
+        Err(_) => Err(Error::internal_err(format!(
+            "git {} timed out after {}s",
+            what,
+            GIT_PROBE_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
 async fn get_repo_latest_commit_hash(
     git_resource: &GitRepositoryResource,
     git_ssh_command: Option<String>,
@@ -2759,10 +3266,7 @@ async fn get_repo_latest_commit_hash(
     }
     git_cmd.stderr(Stdio::piped());
 
-    let output = git_cmd
-        .output()
-        .await
-        .map_err(|e| Error::internal_err(format!("Failed to execute git command: {}", e)))?;
+    let output = run_git_probe(git_cmd, "ls-remote").await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8(output.stderr)
@@ -2794,6 +3298,234 @@ async fn get_repo_latest_commit_hash(
         })?;
 
     Ok(commit_hash)
+}
+
+/// Load a git-sync repository resource's value with `$var:`/`$res:` references
+/// resolved. Shared by the auto-pull poller (`get_git_repo_head_for_autopull`)
+/// and deploy-mode detection so the interpolation lives in exactly one place.
+///
+/// SECURITY: reads under the system identity (`SUPERADMIN_SYNC_EMAIL`), so it
+/// **bypasses resource RLS** and returns fully-interpolated JSON that **may
+/// contain credentials** (an embedded `$var:` token in the URL). Callers must
+/// have already authorized access to `w_id`, must use it only for git-sync
+/// `git_repository` resources, and must **not** return the resolved value to a
+/// client — derive and return only non-sensitive facts. Pass `allow_cache=true`
+/// for the poller (avoids re-decrypting/re-auditing a `$var:` secret every tick);
+/// pass `false` for on-demand reads that must reflect the current resource.
+pub async fn resolve_git_repository_resource(
+    db: &DB,
+    w_id: &str,
+    git_repo_resource_path: &str,
+    allow_cache: bool,
+) -> Result<Option<serde_json::Value>> {
+    use windmill_common::db::DbWithOptAuthed;
+
+    let resource_path = git_repo_resource_path
+        .strip_prefix("$res:")
+        .unwrap_or(git_repo_resource_path);
+
+    let dba: DbWithOptAuthed<'_, ApiAuthed> = DbWithOptAuthed::DB {
+        db: db.clone(),
+        audit_author: windmill_common::audit::AuditAuthor {
+            username: "git_sync_auto_pull".to_string(),
+            email: windmill_common::users::SUPERADMIN_SYNC_EMAIL.to_string(),
+            username_override: None,
+            token_prefix: None,
+        },
+    };
+
+    get_resource_value_interpolated_internal(&dba, w_id, resource_path, None, None, allow_cache)
+        .await
+}
+
+/// Resolve a workspace git-sync repository and return its current head commit
+/// `(ref_spec, sha)` for the tracked branch, for background auto-pull polling.
+/// Returns `Ok(None)` for repos that cannot be polled in-process (GitHub-App
+/// repos, which sync via webhooks instead).
+pub async fn get_git_repo_head_for_autopull(
+    db: &DB,
+    w_id: &str,
+    git_repo_resource_path: &str,
+) -> Result<Option<(String, String)>> {
+    let value = resolve_git_repository_resource(db, w_id, git_repo_resource_path, true)
+        .await?
+        .ok_or_else(|| {
+            Error::BadRequest(format!(
+                "Git repository resource '{}' not found",
+                git_repo_resource_path
+                    .strip_prefix("$res:")
+                    .unwrap_or(git_repo_resource_path)
+            ))
+        })?;
+
+    if value
+        .get("is_github_app")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+
+    let git_resource: GitRepositoryResource = serde_json::from_value(value)
+        .map_err(|e| Error::BadRequest(format!("Invalid git repository resource: {}", e)))?;
+
+    // The SSH identity is supplied per-call in the authed commit-hash path; the
+    // background poller has none, so an SSH remote can't authenticate here. Fail
+    // with an actionable message instead of a confusing ls-remote auth error —
+    // these repos should use an HTTPS token URL or the GitHub App for auto-pull.
+    let url = git_resource.url.trim_start();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(Error::BadRequest(
+            "Automatic pull can't authenticate an SSH git remote in the background. Use an HTTPS URL with an embedded token, or connect the repository through the GitHub App.".to_string(),
+        ));
+    }
+
+    if let Some(branch) = git_resource.branch.as_deref().filter(|s| !s.is_empty()) {
+        let branch = branch.to_string();
+        let sha = get_repo_latest_commit_hash(&git_resource, None).await?;
+        return Ok(Some((branch, sha)));
+    }
+
+    // No explicit branch: resolve the remote's default-branch NAME along with
+    // its head in one call. Fork sync needs the concrete name to scope
+    // `wm-fork/<branch>/*`, so a bare "HEAD" ref would silently disable it.
+    validate_git_url(&git_resource.url).await?;
+    let mut git_cmd = Command::new("git");
+    git_cmd.args(["ls-remote", "--symref", &git_resource.url, "HEAD"]);
+    git_cmd.stderr(Stdio::piped());
+    let output = run_git_probe(git_cmd, "ls-remote --symref HEAD").await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8(output.stderr)
+            .unwrap_or_else(|_| "Failed to decode stderr".to_string());
+        return Err(Error::BadRequest(format!(
+            "Error resolving git repo HEAD: {}",
+            stderr
+        )));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| Error::internal_err(format!("Failed to decode git output: {}", e)))?;
+    let (branch, sha) = parse_ls_remote_symref_head(&stdout);
+    let sha = sha.ok_or_else(|| {
+        Error::BadRequest(format!(
+            "No HEAD found in repository '{}'",
+            git_resource.url
+        ))
+    })?;
+    Ok(Some((branch.unwrap_or_else(|| "HEAD".to_string()), sha)))
+}
+
+/// Parse `git ls-remote --symref <url> HEAD` output: the `ref:` line names the
+/// default branch, the plain line carries its head sha.
+fn parse_ls_remote_symref_head(stdout: &str) -> (Option<String>, Option<String>) {
+    let mut branch = None;
+    let mut sha = None;
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some("ref:"), Some(target)) => {
+                if let Some(name) = target.strip_prefix("refs/heads/") {
+                    branch = Some(name.to_string());
+                }
+            }
+            (Some(hash), Some("HEAD")) => {
+                sha = Some(hash.to_string());
+            }
+            _ => {}
+        }
+    }
+    (branch, sha)
+}
+
+/// List the head sha of every `wm-fork/<base_branch>/*` branch — plus any
+/// `extra_refs` (dev workspaces' environment-label branches, e.g. `dev`,
+/// `staging`) — of a workspace git-sync repository in one `git ls-remote` call,
+/// for parent-managed fork sync polling. Same auth model and app-repo exclusion
+/// as [`get_git_repo_head_for_autopull`]: returns `Ok(None)` for
+/// GitHub-App-backed repos (polled over the API instead) and errors on SSH
+/// remotes.
+pub async fn get_git_repo_fork_heads_for_autopull(
+    db: &DB,
+    w_id: &str,
+    git_repo_resource_path: &str,
+    base_branch: &str,
+    extra_refs: &[String],
+) -> Result<Option<Vec<(String, String)>>> {
+    use windmill_common::db::DbWithOptAuthed;
+
+    let resource_path = git_repo_resource_path
+        .strip_prefix("$res:")
+        .unwrap_or(git_repo_resource_path);
+
+    let dba: DbWithOptAuthed<'_, ApiAuthed> = DbWithOptAuthed::DB {
+        db: db.clone(),
+        audit_author: windmill_common::audit::AuditAuthor {
+            username: "git_sync_auto_pull".to_string(),
+            email: windmill_common::users::SUPERADMIN_SYNC_EMAIL.to_string(),
+            username_override: None,
+            token_prefix: None,
+        },
+    };
+    let value =
+        get_resource_value_interpolated_internal(&dba, w_id, resource_path, None, None, true)
+            .await?
+            .ok_or_else(|| {
+                Error::BadRequest(format!(
+                    "Git repository resource '{}' not found",
+                    resource_path
+                ))
+            })?;
+
+    if value
+        .get("is_github_app")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+
+    let git_resource: GitRepositoryResource = serde_json::from_value(value)
+        .map_err(|e| Error::BadRequest(format!("Invalid git repository resource: {}", e)))?;
+    let url = git_resource.url.trim_start();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(Error::BadRequest(
+            "Automatic pull can't authenticate an SSH git remote in the background. Use an HTTPS URL with an embedded token, or connect the repository through the GitHub App.".to_string(),
+        ));
+    }
+    validate_git_url(&git_resource.url).await?;
+    validate_git_ref(base_branch)?;
+
+    let mut git_cmd = Command::new("git");
+    git_cmd.args([
+        "ls-remote",
+        &git_resource.url,
+        &format!("refs/heads/wm-fork/{}/*", base_branch),
+    ]);
+    for r in extra_refs {
+        validate_git_ref(r)?;
+        git_cmd.arg(format!("refs/heads/{}", r));
+    }
+    git_cmd.stderr(Stdio::piped());
+    let output = run_git_probe(git_cmd, "ls-remote (fork branches)").await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8(output.stderr)
+            .unwrap_or_else(|_| "Failed to decode stderr".to_string());
+        return Err(Error::BadRequest(format!(
+            "Error listing fork branches: {}",
+            stderr
+        )));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| Error::internal_err(format!("Failed to decode git output: {}", e)))?;
+    let heads = stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let sha = parts.next()?;
+            let branch = parts.next()?.strip_prefix("refs/heads/")?;
+            Some((branch.to_string(), sha.to_string()))
+        })
+        .collect();
+    Ok(Some(heads))
 }
 
 #[cfg(all(
@@ -2830,6 +3562,28 @@ mod tests {
     use serde_json::json;
     use windmill_common::audit::AuditAuthor;
     use windmill_common::db::DbWithOptAuthed;
+
+    #[test]
+    fn parse_symref_head_resolves_default_branch() {
+        let out = "ref: refs/heads/main\tHEAD\n7ddb8cec9a0000000000000000000000000000aa\tHEAD\n";
+        assert_eq!(
+            parse_ls_remote_symref_head(out),
+            (
+                Some("main".to_string()),
+                Some("7ddb8cec9a0000000000000000000000000000aa".to_string())
+            )
+        );
+        // Detached/unknown symref: sha still parses, branch stays None.
+        let out2 = "1234567890000000000000000000000000000000\tHEAD\n";
+        assert_eq!(
+            parse_ls_remote_symref_head(out2),
+            (
+                None,
+                Some("1234567890000000000000000000000000000000".to_string())
+            )
+        );
+        assert_eq!(parse_ls_remote_symref_head(""), (None, None));
+    }
 
     fn test_db_with_opt_authed(db: DB) -> DbWithOptAuthed<'static, ApiAuthed> {
         DbWithOptAuthed::DB {
@@ -3016,6 +3770,32 @@ mod tests {
             extract_host_from_git_url("http://[::1]:8080/repo.git"),
             Some("::1".to_string())
         );
+        // Fragment/query must not leak into the authority (GHSA-p5cj-8cfh-mjv6):
+        // the host is the real authority, not the '@' planted in the fragment/query.
+        assert_eq!(
+            extract_host_from_git_url(
+                "http://127.0.0.1:40173/repo.git#@github.com/windmill-labs/windmill.git"
+            ),
+            Some("127.0.0.1".to_string())
+        );
+        assert_eq!(
+            extract_host_from_git_url(
+                "http://127.0.0.1:40173/repo.git?@github.com/windmill-labs/windmill.git"
+            ),
+            Some("127.0.0.1".to_string())
+        );
+        // Path-less authority terminated by the fragment (exercises the '#' branch
+        // of the authority boundary directly).
+        assert_eq!(
+            extract_host_from_git_url("http://127.0.0.1#@github.com"),
+            Some("127.0.0.1".to_string())
+        );
+        // SCP-style with a planted extra '@' must resolve to the real host, not the
+        // credential segment.
+        assert_eq!(
+            extract_host_from_git_url("a@b@127.0.0.1:user/repo.git"),
+            Some("127.0.0.1".to_string())
+        );
         // No host extractable
         assert_eq!(extract_host_from_git_url("/local/path"), None);
         assert_eq!(
@@ -3052,12 +3832,26 @@ mod tests {
         assert!(is_private_or_reserved_ip(
             &"100.64.0.1".parse::<IpAddr>().unwrap()
         ));
-        // Unspecified
+        // "This network" 0.0.0.0/8, not just the unspecified address
         assert!(is_private_or_reserved_ip(
             &"0.0.0.0".parse::<IpAddr>().unwrap()
         ));
+        assert!(is_private_or_reserved_ip(
+            &"0.0.0.1".parse::<IpAddr>().unwrap()
+        ));
         // IPv6 loopback
         assert!(is_private_or_reserved_ip(&"::1".parse::<IpAddr>().unwrap()));
+        // IPv6 unique local address (fc00::/7)
+        assert!(is_private_or_reserved_ip(
+            &"fd00::1".parse::<IpAddr>().unwrap()
+        ));
+        assert!(is_private_or_reserved_ip(
+            &"fc00::1".parse::<IpAddr>().unwrap()
+        ));
+        // IPv6 link-local (fe80::/10)
+        assert!(is_private_or_reserved_ip(
+            &"fe80::1".parse::<IpAddr>().unwrap()
+        ));
         // IPv4-mapped IPv6
         assert!(is_private_or_reserved_ip(
             &"::ffff:127.0.0.1".parse::<IpAddr>().unwrap()
@@ -3068,6 +3862,12 @@ mod tests {
         ));
         assert!(!is_private_or_reserved_ip(
             &"140.82.121.4".parse::<IpAddr>().unwrap()
+        ));
+        // Public IPv6 should pass
+        assert!(!is_private_or_reserved_ip(
+            &"2606:2800:220:1:248:1893:25c8:1946"
+                .parse::<IpAddr>()
+                .unwrap()
         ));
     }
 
@@ -3092,6 +3892,10 @@ mod tests {
             .await
             .is_err());
         assert!(validate_git_url("git://0.0.0.0/repo.git").await.is_err());
+        // IPv6 loopback, unique-local, and link-local literals
+        assert!(validate_git_url("git://[::1]/repo.git").await.is_err());
+        assert!(validate_git_url("git://[fd00::1]/repo.git").await.is_err());
+        assert!(validate_git_url("git://[fe80::1]/repo.git").await.is_err());
     }
 
     #[tokio::test]
@@ -3127,5 +3931,31 @@ mod tests {
     async fn test_validate_git_url_blocks_option_injection() {
         assert!(validate_git_url("-evil").await.is_err());
         assert!(validate_git_url("--upload-pack=evil").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_validate_git_url_blocks_fragment_query_ssrf() {
+        // GHSA-p5cj-8cfh-mjv6: a loopback authority must stay blocked, and the
+        // fragment/query `@public-host` bypasses of #8600 must be rejected so the
+        // host git dials can never diverge from the validated host.
+        assert!(validate_git_url("http://127.0.0.1:40173/repo.git")
+            .await
+            .is_err());
+        assert!(validate_git_url(
+            "http://127.0.0.1:40173/repo.git#@github.com/windmill-labs/windmill.git"
+        )
+        .await
+        .is_err());
+        assert!(validate_git_url(
+            "http://127.0.0.1:40173/repo.git?@github.com/windmill-labs/windmill.git"
+        )
+        .await
+        .is_err());
+        // A legitimate public repo URL still validates.
+        assert!(
+            validate_git_url("https://github.com/windmill-labs/windmill.git")
+                .await
+                .is_ok()
+        );
     }
 }

@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { Drawer, DrawerContent } from '$lib/components/common'
+	import { base } from '$lib/base'
+	import RawAppRecordSession from '$lib/components/workspaceSettings/RawAppRecordSession.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import { isMac, userPathPrefix } from '$lib/utils'
 	import { editPathFor } from '$lib/components/workspacePicker'
@@ -7,23 +9,17 @@
 
 	import { AppService, type Policy } from '$lib/gen'
 	import { UserDraft } from '$lib/userDraft.svelte'
+	import OpenInSessionButton, {
+		type OpenInSessionSource
+	} from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { discardDraftAfterDeploy } from '$lib/userDraftToast'
-	import { rawAppToHubUrl } from '$lib/hub'
-	import {
-		enterpriseLicense,
-		hubBaseUrlStore,
-		userStore,
-		userWorkspaces,
-		workspaceStore
-	} from '$lib/stores'
-	import YAML from 'yaml'
+	import { enterpriseLicense, userStore, userWorkspaces, workspaceStore } from '$lib/stores'
 	import {
 		Bug,
 		DiffIcon,
-		Download,
 		EllipsisVertical,
 		FileJson,
-		Globe,
+		Circle,
 		History,
 		PanelLeft,
 		PanelLeftClose,
@@ -76,7 +72,7 @@
 	import { AIBtnClasses } from '../copilot/chat/AIButtonStyle'
 	import { stripRawAppDiffNoise } from './utils'
 	import type { RawAppData } from './dataTableRefUtils'
-	import { buildForkEditUrl, editInForkAllowed, editInForkLabel } from '$lib/utils/editInFork'
+	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
 
 	// async function hash(message) {
@@ -118,6 +114,9 @@
 		/** Initial labels for the app, threaded from the loaded app data. */
 		labels?: string[]
 		appPath: string
+		/** "Open in AI session" hand-off, owned by the editor (it persists the
+		 * draft the session preview loads). Undefined until the app has a path. */
+		sessionOpen?: OpenInSessionSource
 		runnables: Record<string, Runnable>
 		files: Record<string, string> | undefined
 		/** Data configuration including tables and creation policy */
@@ -135,6 +134,10 @@
 		onOpenYamlEditor?: () => void
 		sidebarCollapsed?: boolean
 		onToggleSidebar?: () => void
+		/** Condensed top bar: smaller (sm) buttons, a shorter bar, and the
+		 * EditorHeader's path/breadcrumb row dropped (summary only). Used by the
+		 * session preview to save vertical room. */
+		condensedHeader?: boolean
 		onNavigate?: (item: import('$lib/components/workspacePicker').WorkspaceItem) => void
 		liveEditorDraftStoragePath?: string
 		/** Indicator-only overrides for the sessions preview: the AutosaveIndicator
@@ -179,6 +182,7 @@
 		newPath = '',
 		labels: initialLabels = undefined,
 		appPath,
+		sessionOpen,
 		runnables,
 		data,
 		files,
@@ -192,6 +196,7 @@
 		onOpenYamlEditor = undefined,
 		sidebarCollapsed = false,
 		onToggleSidebar = undefined,
+		condensedHeader = false,
 		onNavigate = undefined,
 		liveEditorDraftStoragePath = undefined,
 		autosaveWorkspace = undefined,
@@ -213,7 +218,7 @@
 
 	// The AutosaveIndicator watches these; in the sessions preview they're the
 	// session's (workspace, path), else the full-page editor's own values.
-	const indicatorWorkspace = $derived(autosaveWorkspace ?? $workspaceStore)
+	const opWorkspace = $derived(autosaveWorkspace ?? $workspaceStore)
 	const indicatorPath = $derived(autosavePath ?? liveEditorDraftStoragePath)
 
 	$effect(() => {
@@ -240,8 +245,8 @@
 	)
 
 	$effect(() => {
-		if (liveEditorDraftStoragePath === undefined || !$workspaceStore) return
-		const workspace = $workspaceStore
+		if (liveEditorDraftStoragePath === undefined || !opWorkspace) return
+		const workspace = opWorkspace
 		UserDraft.setLiveEditorDraft({
 			workspace,
 			itemKind: 'raw_app',
@@ -272,44 +277,16 @@
 
 	let saveDrawerOpen = $state(false)
 	let historyBrowserDrawerOpen = $state(false)
-	let publishToHubDrawerOpen = $state(false)
-	let publishingToHub = $state(false)
+	let recordDrawer = $state<Drawer | undefined>(undefined)
 	let deploymentMsg: string | undefined = $state(undefined)
 
 	// Top-bar responsive collapse — container width, not viewport.
 	let topbarWidth = $state(0)
 	const compactTopbar = $derived(topbarWidth > 0 && topbarWidth < 720)
 
-	async function publishToHub() {
-		if (!app) return
-		publishingToHub = true
-		try {
-			const { default: JSZip } = await import('jszip')
-			const { js, css } = await getBundle()
-			const zip = new JSZip()
-			zip.file('app.yaml', YAML.stringify(app))
-			zip.file('bundle.js', js)
-			zip.file('bundle.css', css)
-			const blob = await zip.generateAsync({ type: 'blob' })
-
-			// Download the zip
-			const url = window.URL.createObjectURL(blob)
-			const a = document.createElement('a')
-			a.href = url
-			a.download = `${(appPath || 'raw-app').replaceAll('/', '__')}.zip`
-			a.click()
-			setTimeout(() => URL.revokeObjectURL(url), 100)
-
-			// Open hub page
-			const hubUrl = rawAppToHubUrl(
-				$hubBaseUrlStore,
-				summary || appPath.split('/').pop()?.replace('_', ' ') || 'my raw app'
-			)
-			window.open(hubUrl.toString(), '_blank')
-		} finally {
-			publishingToHub = false
-		}
-	}
+	// Top-bar button size + bar height. Condensed (session preview) uses the
+	// smallest well-supported unified size (`sm`) so the bar is thinner.
+	const headerBtnSize = $derived(condensedHeader ? 'sm' : 'md')
 
 	function closeSaveDrawer() {
 		saveDrawerOpen = false
@@ -331,7 +308,7 @@
 		try {
 			const { js, css } = await getBundle()
 			await AppService.createAppRaw({
-				workspace: $workspaceStore!,
+				workspace: opWorkspace!,
 				formData: {
 					app: {
 						value: app,
@@ -349,7 +326,7 @@
 			})
 			// New path now exists server-side — drop the autocomplete cache so
 			// it shows up immediately instead of after the 60s TTL.
-			invalidateWorkspacePaths($workspaceStore!)
+			invalidateWorkspacePaths(opWorkspace!)
 			savedApp = {
 				summary: summary,
 				value: structuredClone(stateSnapshot(app)),
@@ -413,7 +390,7 @@
 
 	async function syncWithDeployed() {
 		const deployedApp = await AppService.getAppByPath({
-			workspace: $workspaceStore!,
+			workspace: opWorkspace!,
 			path: appPath!,
 			withStarredInfo: true
 		})
@@ -452,7 +429,7 @@
 			policy.execution_mode = 'publisher'
 		}
 		await AppService.updateAppRaw({
-			workspace: $workspaceStore!,
+			workspace: opWorkspace!,
 			path: appPath!,
 			formData: {
 				app: {
@@ -472,7 +449,7 @@
 				css
 			}
 		})
-		invalidateWorkspacePaths($workspaceStore!)
+		invalidateWorkspacePaths(opWorkspace!)
 		savedApp = {
 			summary: summary,
 			value: structuredClone(stateSnapshot(app)),
@@ -482,7 +459,7 @@
 			labels: $state.snapshot(labels)
 		}
 		const appHistory = await AppService.getAppHistoryByPath({
-			workspace: $workspaceStore!,
+			workspace: opWorkspace!,
 			path: npath
 		})
 		version = appHistory[0]?.version
@@ -506,7 +483,7 @@
 	async function setPublishState(message?: string) {
 		await computeTriggerables()
 		await AppService.updateApp({
-			workspace: $workspaceStore!,
+			workspace: opWorkspace!,
 			path: appPath,
 			requestBody: { policy }
 		})
@@ -531,7 +508,7 @@
 		}
 		try {
 			const appVersion = await AppService.getAppLatestVersion({
-				workspace: $workspaceStore!,
+				workspace: opWorkspace!,
 				path: appPath
 			})
 			onLatest = appVersion?.version === undefined || version === appVersion?.version
@@ -590,11 +567,12 @@
 			action: () => onOpenYamlEditor?.()
 		},
 		{
-			displayName: 'Publish to Hub',
-			icon: Globe,
+			displayName: 'Record demo',
+			icon: Circle,
 			action: () => {
-				publishToHubDrawerOpen = true
-			}
+				recordDrawer?.openDrawer()
+			},
+			disabled: !savedApp
 		}
 	])
 
@@ -698,6 +676,7 @@
 			{onLatest}
 			{savedApp}
 			rawApp
+			operatingWorkspace={opWorkspace}
 			bind:summary
 			bind:customPath
 			bind:deploymentMsg
@@ -716,37 +695,36 @@
 	</DrawerContent>
 </Drawer>
 
-<Drawer bind:open={publishToHubDrawerOpen} size="600px">
-	<DrawerContent title="Publish to Hub" on:close={() => (publishToHubDrawerOpen = false)}>
-		{#snippet actions()}
-			<Button
-				loading={publishingToHub}
-				disabled={!app}
-				on:click={publishToHub}
-				variant="accent"
-				startIcon={{ icon: Download }}
-			>
-				Download & open hub
-			</Button>
-		{/snippet}
-		<div class="flex flex-col gap-4">
-			<p class="text-secondary text-sm">
-				This will download a zip file containing your raw app bundle and open the Windmill Hub
-				submission page.
-			</p>
-			<div class="text-sm">
-				<p class="font-semibold mb-2">The zip file will contain:</p>
-				<ul class="list-disc list-inside text-secondary space-y-1">
-					<li
-						><code class="text-xs bg-surface-secondary px-1 rounded">app.yaml</code> - App configuration</li
-					>
-					<li
-						><code class="text-xs bg-surface-secondary px-1 rounded">bundle.js</code> - JavaScript bundle</li
-					>
-					<li
-						><code class="text-xs bg-surface-secondary px-1 rounded">bundle.css</code> - CSS styles</li
-					>
-				</ul>
+<!-- Full screen: the demo is recorded at the size it replays at. -->
+<Drawer bind:this={recordDrawer} size="100vw">
+	<DrawerContent
+		title="Record a demo — {savedApp?.path ?? appPath}"
+		on:close={() => recordDrawer?.closeDrawer()}
+	>
+		<div class="flex flex-col h-full min-h-0 gap-2">
+			<div class="text-xs text-secondary flex flex-col gap-1">
+				<span>
+					Use the app the way someone else would — each interaction becomes a step, and the
+					recording captures the page as they would see it. Passwords are masked; add
+					<span class="font-mono">data-wm-no-record</span> to anything else that should stay out.
+				</span>
+				<span>
+					Stop recording, then <b>Download</b> the JSON. It is self-contained: open it on
+					<a href="{base}/replay" target="_blank" rel="noreferrer" class="text-blue-500 underline">
+						{base}/replay
+					</a>
+					— a public page that needs no login and can be embedded in an iframe. Host the JSON anywhere
+					it can be fetched (S3, GitHub raw, your docs site) and link
+					<span class="font-mono">{base}/replay?src=&lt;url&gt;</span> to have it load itself. Windmill
+					keeps no copy.
+				</span>
+			</div>
+			<div class="flex-1 min-h-0">
+				{#if recordDrawer}
+					<!-- opWorkspace, not the selected one: a session edits an app that may
+				     live in another workspace, and recording must load and run it there. -->
+					<RawAppRecordSession workspace={opWorkspace ?? ''} path={savedApp?.path ?? appPath} />
+				{/if}
 			</div>
 		</div>
 	</DrawerContent>
@@ -768,9 +746,15 @@
 
 <div
 	bind:clientWidth={topbarWidth}
-	class="flex flex-row justify-between gap-2 gap-y-2 px-2 items-center overflow-y-visible overflow-x-auto max-h-12 h-12 shrink-0"
+	class="flex flex-row justify-between gap-2 gap-y-2 px-2 items-center overflow-y-visible overflow-x-auto shrink-0 {condensedHeader
+		? 'max-h-9 h-9'
+		: 'max-h-12 h-12'}"
 >
-	<div class="flex flex-row gap-2 items-center min-w-[200px]">
+	<!-- Identity block: shrinks/truncates first so the cloud indicator and the
+	     action buttons stay visible. Without min-w-0 the breadcrumb + summary
+	     overflow this box on narrow widths and get overlapped by the (formerly
+	     un-pinned) action group, hiding the autosave cloud. -->
+	<div class="flex flex-row gap-2 items-center min-w-0">
 		{#if onToggleSidebar}
 			<Button
 				unifiedSize="sm"
@@ -781,17 +765,21 @@
 				on:click={() => onToggleSidebar?.()}
 			/>
 		{/if}
-		<EditorHeader
-			bind:summary
-			bind:path={newEditedPath}
-			savedPath={appPath || newPath || undefined}
-			kind="app"
-			raw_app
-			onNavigate={(item) => (onNavigate ? onNavigate(item) : goto(editPathFor(item)))}
-		/>
-		{#if indicatorWorkspace && indicatorPath !== undefined}
+		<div class="min-w-0 overflow-hidden">
+			<EditorHeader
+				bind:summary
+				bind:path={newEditedPath}
+				savedPath={appPath || newPath || undefined}
+				kind="app"
+				raw_app
+				hidePath={condensedHeader}
+				workspaceId={autosaveWorkspace}
+				onNavigate={(item) => (onNavigate ? onNavigate(item) : goto(editPathFor(item)))}
+			/>
+		</div>
+		{#if opWorkspace && indicatorPath !== undefined}
 			<AutosaveIndicator
-				workspace={indicatorWorkspace}
+				workspace={opWorkspace}
 				itemKind="raw_app"
 				path={indicatorPath}
 				draftOnly={newApp}
@@ -803,15 +791,17 @@
 		{/if}
 	</div>
 
-	{#if $enterpriseLicense && appPath != ''}
-		<Awareness />
+	{#if $enterpriseLicense && appPath != '' && !inSessionPane}
+		<div class="shrink-0">
+			<Awareness />
+		</div>
 	{/if}
-	<div class="flex flex-row gap-2 justify-end items-center overflow-visible">
+	<div class="flex flex-row gap-2 justify-end items-center overflow-visible shrink-0">
 		<DropdownV2 items={moreItems} class="h-auto">
 			{#snippet buttonReplacement()}
 				<Button
 					nonCaptureEvent
-					unifiedSize="md"
+					unifiedSize={headerBtnSize}
 					variant="subtle"
 					startIcon={{ icon: EllipsisVertical }}
 					iconOnly
@@ -832,7 +822,7 @@
 		>
 			<Button
 				variant="default"
-				unifiedSize="md"
+				unifiedSize={headerBtnSize}
 				on:click={() => openDiffDrawer()}
 				disabled={!savedApp || newApp || savedApp?.no_deployed === true}
 				btnClasses={!savedApp || newApp || savedApp?.no_deployed === true
@@ -854,7 +844,7 @@
 					jobsDrawerOpen = true
 				}}
 				color="light"
-				unifiedSize="md"
+				unifiedSize={headerBtnSize}
 				variant="default"
 				btnClasses="relative"
 			>
@@ -869,23 +859,25 @@
 			</Button>
 		</div>
 		<AppExportButton bind:this={appExport} />
-		{#if !inSessionPane}
-			<Button
-				unifiedSize="md"
-				variant="default"
-				onClick={() => aiChatManager.toggleOpen()}
-				startIcon={{ icon: WandSparkles }}
-				iconOnly
-				btnClasses={AIBtnClasses('default')}
-			>
-				AI
-			</Button>
-		{/if}
+		<OpenInSessionButton source={sessionOpen}>
+			{#snippet fallback()}
+				<Button
+					unifiedSize={headerBtnSize}
+					variant="default"
+					onClick={() => aiChatManager.toggleOpen()}
+					startIcon={{ icon: WandSparkles }}
+					iconOnly
+					btnClasses={AIBtnClasses('default')}
+				>
+					AI
+				</Button>
+			{/snippet}
+		</OpenInSessionButton>
 		<Button
 			loading={loading.save}
 			startIcon={{ icon: Save }}
 			on:click={save}
-			unifiedSize="md"
+			unifiedSize={headerBtnSize}
 			variant="accent"
 			dropdownItems={appPath != ''
 				? () => [
@@ -895,12 +887,12 @@
 								window.open(`/apps/add?template=${appPath}`)
 							}
 						},
-						...(!isCloudHosted() && editInForkAllowed($workspaceStore, $userWorkspaces)
+						...(!isCloudHosted() && editInForkAllowed(opWorkspace, $userWorkspaces)
 							? [
 									{
-										label: editInForkLabel($workspaceStore, $userWorkspaces),
+										label: editInForkLabel(opWorkspace, $userWorkspaces),
 										onClick: () => {
-											window.open(buildForkEditUrl('raw_app', appPath))
+											openEditInFork('raw_app', appPath, opWorkspace)
 										}
 									}
 								]

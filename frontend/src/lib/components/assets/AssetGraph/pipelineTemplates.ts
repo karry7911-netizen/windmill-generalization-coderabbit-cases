@@ -118,7 +118,10 @@ const LANG_COMPATIBILITY: Record<ScriptLang, PipelineOutputKind[]> = {
 	bunnative: ['none'],
 	nativets: ['none'],
 	ruby: ['none'],
-	rlang: ['none']
+	rlang: ['none'],
+	// A dbt script's outputs come from its manifest, not from a Windmill
+	// template — the picker has nothing to generate for it.
+	dbt: ['none']
 }
 
 export function compatibleOutputKinds(lang: ScriptLang): PipelineOutputKind[] {
@@ -175,16 +178,16 @@ export function autoOutputAsset(
 		case 'ducklake':
 		case 'materialize':
 			return { kind: 'ducklake', path: `main/${adj}_${pick(TABLE_NOUNS)}_${slug}` }
-		// s3 outputs use the canonical slashless key. `parse_asset_syntax`
-		// normalizes `s3:///<key>` (default storage) and `s3://<key>` to the
-		// bare `<key>`, so the seeded draft asset must be slashless to match the
-		// deploy-time inferred identity — otherwise the post-deploy drift check
-		// would flag the output as a phantom `/`-prefixed node. The generated
-		// bodies still emit the `s3:///<key>` default-storage URI for runtime I/O.
+		// s3 paths carry the canonical leading slash of a default-storage
+		// object (`s3:///<key>` parses to path `/<key>`). The deploy-time
+		// parser stores writes in that form — a slashless seeded path would
+		// never match it, and the post-deploy drift check would report the
+		// output as lost (it isn't; the key differs by one '/'). Bodies emit
+		// the path verbatim after `s3://`, so the slash round-trips.
 		case 's3_parquet':
 			return {
 				kind: 's3object',
-				path: `pipelines/${folder}/${adj}_${pick(DATASET_NOUNS)}_${slug}.parquet`
+				path: `/pipelines/${folder}/${adj}_${pick(DATASET_NOUNS)}_${slug}.parquet`
 			}
 		case 's3_object': {
 			// duckdb's natural output for a generic blob is CSV (one COPY TO
@@ -194,7 +197,7 @@ export function autoOutputAsset(
 			const ext = language === 'duckdb' ? 'csv' : 'json'
 			return {
 				kind: 's3object',
-				path: `pipelines/${folder}/${adj}_${pick(FILE_NOUNS)}_${slug}.${ext}`
+				path: `/pipelines/${folder}/${adj}_${pick(FILE_NOUNS)}_${slug}.${ext}`
 			}
 		}
 		// A macro library produces no asset — its "output" is the registry
@@ -215,18 +218,12 @@ const ASSET_URI_PREFIX: Record<AssetKind, string> = {
 	resource: '$res:',
 	ducklake: 'ducklake://',
 	datatable: 'datatable://',
-	volume: 'volume://'
+	volume: 'volume://',
+	dbt: 'dbt://'
 }
 
 export function assetUri(asset: { kind: AssetKind; path: string }): string {
 	return `${ASSET_URI_PREFIX[asset.kind]}${asset.path}`
-}
-
-// Bare object key for the SDK's `{ s3: <key> }` / `s3:///<key>` forms. Asset
-// paths are already canonical slashless keys; strip stray leading slashes
-// defensively so the emitted key never starts with '/'.
-function s3Key(path: string): string {
-	return path.replace(/^\/+/, '')
 }
 
 // Splits a datatable asset path (`<db>/<table>` or `<db>/<schema>.<table>`)
@@ -309,6 +306,7 @@ export type DraftTriggerSource =
 				| 'email'
 				| 'kafka'
 				| 'mqtt'
+				| 'amqp'
 				| 'nats'
 				| 'postgres'
 				| 'sqs'
@@ -390,16 +388,13 @@ function header(ctx: TemplateContext): string {
 					`${p} Consumers just call these by name; add \`${p} use <this-script-path>\` in a consumer to force-inject the whole library`
 				]
 			: []
-	// Discoverability hint — the three annotations users most often miss
-	// when authoring their first pipeline script. Single line, real
-	// example values (not placeholders) so users see the syntax. Docs
-	// link is the canonical reference once they want the details. A blank
-	// line separates it from the parsed annotations above (`// pipeline`,
-	// `// on …`) so the editor reads as "real annotations, then a hint".
-	// Reads of a ducklake/s3 table auto-trigger this script when that table
-	// changes — `// mute <asset>` opts a read out of the cascade. The rest are
-	// the annotations users most often miss.
-	const more = `${p} More: mute <asset> to not cascade on a read, partitioned daily, freshness 1h, retry 3, tag heavy — https://www.windmill.dev/docs/core_concepts/pipelines`
+	// Discoverability hint — a single pointer to the docs rather than a dump of
+	// every optional annotation. New users found the old feature list
+	// (mute/partitioned/freshness/retry/tag on one line) overwhelming; the docs
+	// are the canonical reference once they want any of it. A blank line
+	// separates it from the parsed annotations above (`// pipeline`, `// on …`)
+	// so the editor reads as "real annotations, then a hint".
+	const more = `${p} Optional: partitioning, freshness, retries & cascade control — https://www.windmill.dev/docs/core_concepts/pipelines`
 	return [`${p} pipeline`, ...lines, ...matLine, ...macrosLine, '', more, ''].join('\n')
 }
 
@@ -440,11 +435,12 @@ function bodyTs(ctx: TemplateContext): string {
 		if (!input) return ''
 		switch (input.kind) {
 			case 's3object':
-				// `s3:///<key>` URI — one spelling shared with the `// on
-				// s3:///…` annotation form (the object literal `{ s3: <key> }`
-				// is equivalent).
+				// `input.path` encodes storage as `<storage>/<key>` (an empty
+				// storage segment — leading slash — is the workspace default).
+				// Emit it verbatim after `s3://` so a named-storage input keeps
+				// its storage; stripping the slash reads the default-storage key.
 				return [
-					`  const buf = await wmill.loadS3File(${JSON.stringify(`s3:///${s3Key(input.path)}`)})`,
+					`  const buf = await wmill.loadS3File(${JSON.stringify(`s3://${input.path}`)})`,
 					`  const rows = JSON.parse(new TextDecoder().decode(buf))`,
 					``
 				].join('\n')
@@ -470,10 +466,10 @@ function bodyTs(ctx: TemplateContext): string {
 		switch (outputKind) {
 			case 's3_parquet':
 			case 's3_object':
-				// `s3:///<key>` URI — see the loadS3File note above.
+				// `s3://<storage>/<key>` URI — see the loadS3File note above.
 				return [
 					`  const payload = new TextEncoder().encode(JSON.stringify(rows))`,
-					`  await wmill.writeS3File(${JSON.stringify(`s3:///${s3Key(output.path)}`)}, payload)`
+					`  await wmill.writeS3File(${JSON.stringify(`s3://${output.path}`)}, payload)`
 				].join('\n')
 			case 'datatable': {
 				const dbName = output.path.split('/')[0] ?? 'main'
@@ -527,11 +523,12 @@ function bodyPython(ctx: TemplateContext): string {
 		if (!input) return ''
 		switch (input.kind) {
 			case 's3object':
-				// `s3:///<key>` URI — SDK string params must be s3:// URIs
-				// (bare keys are rejected), and this form matches the
-				// `# on s3:///…` annotation spelling.
+				// SDK string params must be s3:// URIs (bare keys are rejected).
+				// `input.path` encodes storage as `<storage>/<key>` (empty storage
+				// segment — leading slash — is the workspace default), so emit it
+				// verbatim after `s3://` to preserve a named-storage input.
 				return [
-					`    buf = wmill.load_s3_file(${JSON.stringify(`s3:///${s3Key(input.path)}`)})`,
+					`    buf = wmill.load_s3_file(${JSON.stringify(`s3://${input.path}`)})`,
 					`    import json; rows = json.loads(buf.decode("utf-8"))`
 				].join('\n')
 			case 'datatable':
@@ -554,10 +551,10 @@ function bodyPython(ctx: TemplateContext): string {
 		switch (outputKind) {
 			case 's3_parquet':
 			case 's3_object':
-				// `s3:///<key>` URI — see the load_s3_file note above.
+				// `s3://<storage>/<key>` URI — see the load_s3_file note above.
 				return [
 					`    import json`,
-					`    wmill.write_s3_file(${JSON.stringify(`s3:///${s3Key(output.path)}`)}, json.dumps(rows).encode("utf-8"))`
+					`    wmill.write_s3_file(${JSON.stringify(`s3://${output.path}`)}, json.dumps(rows).encode("utf-8"))`
 				].join('\n')
 			case 'datatable': {
 				const dbName = output.path.split('/')[0] ?? 'main'
@@ -638,14 +635,6 @@ function bodyDuckdb(ctx: TemplateContext): string {
 	}
 	if (ducklakeDb) {
 		lines.push(`ATTACH 'ducklake://${ducklakeDb}' AS lake;`)
-		if (input?.kind === 'ducklake') {
-			// Discoverability hint: every materialize records a DuckLake snapshot,
-			// so a consumer can pin its read to a past version. Snapshot ids live
-			// in the asset's History tab.
-			lines.push(
-				`-- time-travel: read a past snapshot with \`FROM ${`lake.${catalogTableRef(input.path)}`} AT (VERSION => 42)\``
-			)
-		}
 	}
 	if (datatableDb || ducklakeDb) lines.push('')
 
@@ -657,7 +646,7 @@ function bodyDuckdb(ctx: TemplateContext): string {
 		if (!input) return null
 		switch (input.kind) {
 			case 's3object':
-				return `read_parquet('s3:///${input.path}')`
+				return `read_parquet('s3://${input.path}')`
 			case 'datatable':
 				// `pg` is the attached Postgres catalog (see ATTACH above).
 				// Use a 2-part `pg.<table>` ref so the asset parser maps it
@@ -680,7 +669,7 @@ function bodyDuckdb(ctx: TemplateContext): string {
 					`COPY (`,
 					`  SELECT *`,
 					`  FROM ${fromExpr}`,
-					`) TO 's3:///${output.path}' (FORMAT 'parquet');`
+					`) TO 's3://${output.path}' (FORMAT 'parquet');`
 				)
 			}
 			break
@@ -691,7 +680,7 @@ function bodyDuckdb(ctx: TemplateContext): string {
 					`COPY (`,
 					`  SELECT *`,
 					`  FROM ${fromExpr}`,
-					`) TO 's3:///${output.path}' (FORMAT 'csv', HEADER);`
+					`) TO 's3://${output.path}' (FORMAT 'csv', HEADER);`
 				)
 			}
 			break
@@ -714,13 +703,12 @@ function bodyDuckdb(ctx: TemplateContext): string {
 			// Partitioned? `{partition}` is the slice's identity string. For a
 			// time grain the runtime injects a `wm_partition(ts)` macro that
 			// buckets a timestamp with that same identity format, so one
-			// grain-agnostic line filters the source to the active slice — no
+			// grain-agnostic filter line targets the active slice — no
 			// hand-written strftime format, no `= TIMESTAMP {partition}` cast
-			// (which errors for hourly/weekly/monthly). Kept as a comment because
-			// we don't know the user's timestamp column. See partitioning docs.
+			// (which errors for hourly/weekly/monthly). One commented line keeps
+			// the scaffold light; docs cover dynamic-grain keys.
 			lines.push(
-				`-- Partitioned? Filter to the active slice (uncomment, set your timestamp column):`,
-				`--   WHERE wm_partition(<ts_col>) = {partition}   -- dynamic grain: WHERE <key_col> = {partition}`,
+				`-- Partitioned? Filter the source to the active slice: WHERE wm_partition(<ts_col>) = {partition}`,
 				`SELECT * FROM ${inSql ?? '(SELECT 1 AS placeholder)'};`
 			)
 			break

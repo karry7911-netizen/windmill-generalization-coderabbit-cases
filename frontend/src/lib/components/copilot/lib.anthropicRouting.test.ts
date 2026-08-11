@@ -79,6 +79,7 @@ const messages: ChatCompletionMessageParam[] = [{ role: 'user', content: 'hi' }]
 let anthropicCreate: ReturnType<typeof vi.fn>
 let anthropicStream: ReturnType<typeof vi.fn>
 let openaiCreate: ReturnType<typeof vi.fn>
+let openaiResponsesCreate: ReturnType<typeof vi.fn>
 
 async function setupClients() {
 	const { workspaceAIClients } = await import('./lib')
@@ -102,12 +103,14 @@ async function setupClients() {
 			])
 		)
 	openaiCreate = vi.fn().mockResolvedValue({ choices: [{ message: { content: 'openai text' } }] })
+	openaiResponsesCreate = vi.fn().mockResolvedValue({ output_text: 'responses text' })
 
 	vi.spyOn(workspaceAIClients, 'getAnthropicClient').mockReturnValue({
 		messages: { create: anthropicCreate, stream: anthropicStream }
 	} as any)
 	vi.spyOn(workspaceAIClients, 'getOpenaiClient').mockReturnValue({
-		chat: { completions: { create: openaiCreate } }
+		chat: { completions: { create: openaiCreate } },
+		responses: { create: openaiResponsesCreate }
 	} as any)
 }
 
@@ -134,9 +137,8 @@ describe('Anthropic Messages API routing', () => {
 
 		const headers = anthropicCreate.mock.calls[0][1].headers
 		// X-Provider must carry the real provider so the backend resolves Foundry
-		// credentials/URL; the SDK header selects the Messages API path.
+		// credentials and URL.
 		expect(headers['X-Provider']).toBe('azure_foundry')
-		expect(headers['X-Anthropic-SDK']).toBe('true')
 	})
 
 	it('getNonStreamingCompletion routes native Anthropic through the Anthropic client', async () => {
@@ -195,6 +197,39 @@ describe('Anthropic Messages API routing', () => {
 		expect(headers['X-Resource-Path']).toBe('u/admin/foundry')
 	})
 
+	it('caps max_tokens for metadata completions so the Anthropic SDK stays non-streaming', async () => {
+		const { getNonStreamingCompletion, getNonStreamingMetadataCompletion, METADATA_MAX_TOKENS } =
+			await import('./lib')
+		// claude-sonnet defaults to 64000 max_tokens; the Anthropic SDK refuses a
+		// non-streaming request that large (>10min worst case), which silently broke
+		// session auto-rename and the other metadata generators.
+		h.currentModel = { provider: 'anthropic', model: 'claude-sonnet-4-6' }
+
+		await getNonStreamingCompletion(messages, new AbortController())
+		expect(anthropicCreate.mock.calls[0][0].max_tokens).toBe(64000)
+
+		anthropicCreate.mockClear()
+		await getNonStreamingMetadataCompletion(messages, new AbortController())
+		expect(anthropicCreate.mock.calls[0][0].max_tokens).toBe(METADATA_MAX_TOKENS)
+		expect(METADATA_MAX_TOKENS).toBeLessThanOrEqual(21333)
+	})
+
+	it('caps max_output_tokens for metadata completions on the OpenAI Responses path', async () => {
+		const { getNonStreamingCompletion, getNonStreamingMetadataCompletion, METADATA_MAX_TOKENS } =
+			await import('./lib')
+		// OpenAI/Azure non-streaming routes through the Responses API; the cap must
+		// reach it too, not just the Anthropic and chat.completions paths.
+		h.currentModel = { provider: 'openai', model: 'gpt-4o' }
+
+		await getNonStreamingCompletion(messages, new AbortController())
+		expect(openaiResponsesCreate).toHaveBeenCalledTimes(1)
+		expect(openaiResponsesCreate.mock.calls[0][0].max_output_tokens).toBe(16384)
+
+		openaiResponsesCreate.mockClear()
+		await getNonStreamingMetadataCompletion(messages, new AbortController())
+		expect(openaiResponsesCreate.mock.calls[0][0].max_output_tokens).toBe(METADATA_MAX_TOKENS)
+	})
+
 	it('getFimCompletion no-ops for Anthropic Messages API models', async () => {
 		const { getFimCompletion } = await import('./lib')
 		const fetchSpy = vi.spyOn(globalThis, 'fetch')
@@ -210,5 +245,54 @@ describe('Anthropic Messages API routing', () => {
 		}
 		// no autocomplete request should be issued for these models
 		expect(fetchSpy).not.toHaveBeenCalled()
+	})
+})
+
+// Without an explicit breakpoint Anthropic charges the full prompt on every iteration,
+// and the tool definitions alone are the largest part of a chat request. OpenRouter
+// forwards the field only for Anthropic-backed models, hence the model-level gate.
+describe('OpenRouter prompt caching', () => {
+	const conversation: ChatCompletionMessageParam[] = [
+		{ role: 'system', content: 'system prompt' },
+		{ role: 'user', content: 'first' },
+		{ role: 'assistant', content: 'answer' },
+		{ role: 'tool', tool_call_id: 't1', content: 'tool output' }
+	]
+
+	// The `~` form is OpenRouter's own floating alias for the same vendor, so it has
+	// to reach the same gate — a prefix match on the raw id silently misses it and
+	// puts the chat back on full price every turn.
+	it.each(['anthropic/claude-sonnet-5', '~anthropic/claude-sonnet-latest'])(
+		'breaks on the system prompt and the newest user turn for %s',
+		async (model) => {
+			const { getCompletion } = await import('./lib')
+			h.currentModel = { provider: 'openrouter', model }
+
+			await getCompletion([...conversation], new AbortController(), undefined, {
+				promptCaching: true
+			})
+
+			const sent = openaiCreate.mock.calls[0][0].messages
+			const ephemeral = { type: 'ephemeral' }
+			expect(sent[0].content).toEqual([
+				{ type: 'text', text: 'system prompt', cache_control: ephemeral }
+			])
+			expect(sent[1].content).toEqual([{ type: 'text', text: 'first', cache_control: ephemeral }])
+			expect(sent[3].content).toBe('tool output')
+			// The chat replays this same history through the Anthropic path, which rejects
+			// unknown fields on its own blocks, so the originals must come back untouched.
+			expect(conversation[0].content).toBe('system prompt')
+		}
+	)
+
+	it('leaves other OpenRouter upstreams alone', async () => {
+		const { getCompletion } = await import('./lib')
+		h.currentModel = { provider: 'openrouter', model: 'openai/gpt-5.1' }
+
+		await getCompletion([...conversation], new AbortController(), undefined, {
+			promptCaching: true
+		})
+
+		expect(openaiCreate.mock.calls[0][0].messages[0].content).toBe('system prompt')
 	})
 })

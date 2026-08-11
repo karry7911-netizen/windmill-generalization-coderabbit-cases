@@ -1,9 +1,14 @@
 import { JobService, ScriptService, type AssetKind, type Script, type ScriptLang } from '$lib/gen'
 import { emptySchema, sendUserToast } from '$lib/utils'
 import { inferAssets } from '$lib/infer'
-import { extractWrites, type AssetWithAltAccessType } from '$lib/components/assets/lib'
+import {
+	extractReads,
+	extractWrites,
+	type AssetWithAltAccessType
+} from '$lib/components/assets/lib'
+import { normalizePipelineFolder } from '$lib/utils/pipelineFolder'
 import { assetUri, autoOutputAsset, type PipelineOutputKind } from './pipelineTemplates'
-import { parsePipelineAnnotations } from './parsePipelineAnnotations'
+import { parsePipelineAnnotations, scd2CurrentTargetPath } from './parsePipelineAnnotations'
 import type { AssetGraphResponse } from './types'
 import type {
 	PipelineAIChatHelpers,
@@ -31,6 +36,11 @@ export type PipelineDraft = {
 	localId: string
 	script: Script
 	outputAssets?: Array<{ kind: AssetKind; path: string }>
+	/** Body-inferred reads captured with the draft, so an inactive draft keeps
+	 * its input lineage on the canvas. `undefined` = not captured yet (legacy
+	 * bundle / just-seeded draft) — consumers fall back to the session cache;
+	 * an empty array is an authoritative "reads nothing". */
+	inputAssets?: Array<{ kind: AssetKind; path: string }>
 }
 
 export type PipelineAiHelperDeps = {
@@ -81,28 +91,64 @@ export function makePipelineScript(
 	} as unknown as Script
 }
 
-async function inferOutputAssets(
+async function inferDraftAssets(
 	language: ScriptLang,
 	content: string
-): Promise<Array<{ kind: AssetKind; path: string }>> {
+): Promise<{
+	writes: Array<{ kind: AssetKind; path: string }>
+	reads: Array<{ kind: AssetKind; path: string }>
+}> {
 	try {
 		const inferred = await inferAssets(language, content)
-		if (inferred?.status === 'error') return []
-		return extractWrites((inferred?.assets ?? []) as AssetWithAltAccessType[])
+		if (inferred?.status === 'error') return { writes: [], reads: [] }
+		const assets = (inferred?.assets ?? []) as AssetWithAltAccessType[]
+		return { writes: extractWrites(assets), reads: extractReads(assets) }
 	} catch {
-		return []
+		return { writes: [], reads: [] }
 	}
 }
 
+// `inferAssets` returns body reads/writes but NOT the `// materialize` target,
+// which the parser surfaces separately (resolveGraph adds it the same way).
+// A managed materialize node's output is real and deployable, so fold its
+// target(s) into the detected writes.
+function materializeWrites(content: string): Array<{ kind: AssetKind; path: string }> {
+	const m = parsePipelineAnnotations(content).materialize
+	if (!m) return []
+	const out = [{ kind: m.targetKind, path: m.targetPath }]
+	const current = scd2CurrentTargetPath(m)
+	if (current) out.push({ kind: m.targetKind, path: current })
+	return out
+}
+
+function dedupeAssets(
+	assets: Array<{ kind: AssetKind; path: string }>
+): Array<{ kind: AssetKind; path: string }> {
+	const seen = new Set<string>()
+	return assets.filter((a) => {
+		const key = `${a.kind}:${a.path}`
+		if (seen.has(key)) return false
+		seen.add(key)
+		return true
+	})
+}
+
 export function createPipelineAiHelpers(deps: PipelineAiHelperDeps): PipelineAIChatHelpers {
+	const folderName = () => normalizePipelineFolder(deps.getFolder())
+
 	// A staged draft is always persisted into the OPEN folder's data_pipeline
 	// bundle, so a path outside the folder would silently land an unrelated script
 	// there. Both build and edit must stay scoped to the folder.
 	function assertInFolder(path: string) {
-		const folder = deps.getFolder()
+		const folder = folderName()
 		if (folder && !path.startsWith(`f/${folder}/`)) {
+			// Name the corrected path rather than only the required prefix: the model
+			// otherwise re-sends variants of the same wrong path. A path that is the
+			// folder itself has no node leaf to reuse.
+			const leaf = path.split('/').filter(Boolean).pop()
+			const node = !leaf || leaf === folder ? '<node_name>' : leaf
 			throw new Error(
-				`Pipeline nodes must be in the open folder — use a path under 'f/${folder}/' (got '${path}').`
+				`Pipeline nodes must be in the open folder — use 'f/${folder}/${node}' (got '${path}').`
 			)
 		}
 	}
@@ -160,7 +206,7 @@ export function createPipelineAiHelpers(deps: PipelineAiHelperDeps): PipelineAIC
 				}
 			})
 		return {
-			folder: deps.getFolder(),
+			folder: folderName(),
 			mode: 'edit',
 			nodes,
 			assets: graph.assets.map((a) => assetUri({ kind: a.kind, path: a.path }))
@@ -219,24 +265,38 @@ export function createPipelineAiHelpers(deps: PipelineAiHelperDeps): PipelineAIC
 					)
 				}
 			}
-			const inferred = await inferOutputAssets(language, content)
+			const inferred = await inferDraftAssets(language, content)
 			// Fall back to a seeded output (from the declared output_kind) when the
 			// body doesn't yet write anything inferable.
 			const seeded =
-				inferred[0] ??
+				inferred.writes[0] ??
 				(outputKind
-					? autoOutputAsset(outputKind as PipelineOutputKind, deps.getFolder(), language)
+					? autoOutputAsset(outputKind as PipelineOutputKind, folderName(), language)
 					: undefined)
+			// Effective outputs = what actually becomes an output edge on the canvas:
+			// body/annotation-inferred writes, or the output_kind seed as a fallback.
+			const outputAssets =
+				inferred.writes.length > 0 ? inferred.writes : seeded ? [seeded] : undefined
 			const next = new Map(drafts)
 			next.set(path, {
 				localId: deps.newDraftLocalId(),
 				script: makePipelineScript(language, path, content, new Date().toISOString()),
-				outputAssets: inferred.length > 0 ? inferred : seeded ? [seeded] : undefined
+				outputAssets,
+				inputAssets: inferred.reads
 			})
 			deps.setDrafts(next)
 			deps.onShowDrafts?.()
 			deps.onProposeNode?.(path)
-			return { path }
+			// Report deployable lineage only (body writes + `// materialize` target),
+			// never the random `seeded` placeholder — else a dynamic/unwritten output
+			// reads as wired when the deployed script has no such edge.
+			return {
+				path,
+				detectedReads: inferred.reads.map(assetUri),
+				detectedWrites: dedupeAssets([...inferred.writes, ...materializeWrites(content)]).map(
+					assetUri
+				)
+			}
 		},
 		editNode: async (path, content) => {
 			deps.ensureEditable?.()
@@ -258,16 +318,25 @@ export function createPipelineAiHelpers(deps: PipelineAiHelperDeps): PipelineAIC
 				if (!workspace) throw new Error('No workspace is selected.')
 				baseScript = await ScriptService.getScriptByPath({ workspace, path })
 			}
-			const inferred = await inferOutputAssets(baseScript.language, content)
+			const inferred = await inferDraftAssets(baseScript.language, content)
+			const outputAssets = inferred.writes.length > 0 ? inferred.writes : existing?.outputAssets
 			const next = new Map(drafts)
 			next.set(path, {
 				localId: existing?.localId ?? deps.newDraftLocalId(),
 				script: { ...baseScript, content },
-				outputAssets: inferred.length > 0 ? inferred : existing?.outputAssets
+				outputAssets,
+				inputAssets: inferred.reads
 			})
 			deps.setDrafts(next)
 			deps.onShowDrafts?.()
 			deps.onProposeNode?.(path)
+			// Deployable lineage only (see proposeNode): body writes + materialize target.
+			return {
+				detectedReads: inferred.reads.map(assetUri),
+				detectedWrites: dedupeAssets([...inferred.writes, ...materializeWrites(content)]).map(
+					assetUri
+				)
+			}
 		},
 		removeProposedNode: async (path) => {
 			if (!deps.getDrafts().has(path)) {
